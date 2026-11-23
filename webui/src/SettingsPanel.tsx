@@ -17,10 +17,21 @@ type BaseUrlRow = {
   source: 'json' | 'default'
 }
 
+type RuntimeSettings = {
+  stream_mode: 'retry' | 'stream'
+  rate_limit_rpm: number
+  rate_limit_max_wait_sec: number
+}
+
 type SettingsData = {
   keys: KeyRow[]
   base_urls: BaseUrlRow[]
   web_search: { searxng_url: string }
+  runtime: RuntimeSettings
+  integrations: {
+    claude_code: { configured: boolean }
+    codex: { configured: boolean }
+  }
   secrets_path: string
 }
 
@@ -62,6 +73,9 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
   const [baseDrafts, setBaseDrafts] = useState<Record<string, string>>({})
   const [webSearchDraft, setWebSearchDraft] = useState<string | null>(null)
+  const [runtimeDraft, setRuntimeDraft] = useState<RuntimeSettings | null>(null)
+  const [lastRpm, setLastRpm] = useState(40)
+  const [rpmText, setRpmText] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
@@ -135,6 +149,66 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     if (!confirm('Disable web search and remove the SearXNG URL?')) return
     await mutate('/api/settings/web-search', 'DELETE', undefined, 'Web search disabled.')
     setWebSearchDraft(null)
+  }
+
+  const runtime = runtimeDraft ?? data?.runtime
+
+  const patchRuntime = (patch: Partial<RuntimeSettings>) => {
+    if (!data) return
+    setRuntimeDraft({ ...(runtimeDraft ?? data.runtime), ...patch })
+  }
+
+  const saveRuntime = async () => {
+    if (!data) return
+    const value = runtimeDraft ?? data.runtime
+    const ok = await mutate('/api/settings/runtime', 'PUT', value, 'Runtime settings saved. Applied on the next request.')
+    if (ok) {
+      setRuntimeDraft(null)
+      setRpmText(null)
+    }
+  }
+
+  const removeIntegration = async (target: 'claude-code' | 'codex', label: string) => {
+    if (!confirm(`Remove key-router from ${label}? It will use its own account again.`)) return
+    await mutate(
+      `/api/settings/integrations/${target}`,
+      'DELETE',
+      undefined,
+      `key-router removed from ${label}. Restart the client to apply.`,
+    )
+  }
+
+  const setRpm = (value: number) => {
+    if (value > 0) setLastRpm(value)
+    patchRuntime({ rate_limit_rpm: value })
+  }
+
+  const handleRpmChange = (text: string) => {
+    setRpmText(text)
+    const value = Math.floor(Number(text))
+    if (Number.isFinite(value) && value > 0) {
+      setRpm(Math.min(100000, value))
+    }
+  }
+
+  const handleRpmBlur = () => {
+    const value = Math.floor(Number(rpmText ?? ''))
+    if (!Number.isFinite(value) || value <= 0) {
+      setRpm(0)
+    }
+    setRpmText(null)
+  }
+
+  const toggleUnlimited = () => {
+    if (!data) return
+    const current = (runtimeDraft ?? data.runtime).rate_limit_rpm
+    setRpmText(null)
+    if (current > 0) {
+      setLastRpm(current)
+      setRpm(0)
+    } else {
+      setRpm(lastRpm > 0 ? lastRpm : 40)
+    }
   }
 
   if (!data) {
@@ -289,6 +363,141 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
               </div>
             )
           })}
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Runtime</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Streaming strategy and upstream request pacing. Saved values apply on the next request — no restart.
+          </p>
+        </div>
+
+        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+          <div>
+            <label className={labelCls}>Stream mode</label>
+            <div className="flex flex-wrap gap-2">
+              {([
+                { id: 'retry' as const, label: 'Buffered + retry' },
+                { id: 'stream' as const, label: 'Stream through (no retry)' },
+              ]).map(opt => {
+                const active = (runtime ?? data.runtime).stream_mode === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    onClick={() => patchRuntime({ stream_mode: opt.id })}
+                    className={`h-9 rounded-full border px-4 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-brand bg-brand/10 text-brand'
+                        : 'border-border bg-surface-900 text-text-muted hover:text-text-primary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+              <strong className="font-medium text-text-secondary">Buffered + retry</strong> waits for the whole reply so a model that stops mid-task can be retried (in-process web search needs this).
+              <strong className="ml-1 font-medium text-text-secondary">Stream through</strong> shows the first token immediately but cannot retry and skips in-process web search.
+            </p>
+          </div>
+
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium tracking-widest uppercase text-text-muted">Requests per minute</span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-text-muted">
+                  <input
+                    type="checkbox"
+                    checked={(runtime ?? data.runtime).rate_limit_rpm <= 0}
+                    onChange={toggleUnlimited}
+                    className="h-3.5 w-3.5 accent-brand"
+                  />
+                  Unlimited
+                </label>
+              </div>
+              <input
+                type="number"
+                min={1}
+                max={100000}
+                disabled={(runtime ?? data.runtime).rate_limit_rpm <= 0}
+                value={rpmText ?? ((runtime ?? data.runtime).rate_limit_rpm > 0 ? String((runtime ?? data.runtime).rate_limit_rpm) : '')}
+                placeholder="Unlimited"
+                onChange={e => handleRpmChange(e.target.value)}
+                onBlur={handleRpmBlur}
+                className={`${inputCls} disabled:cursor-not-allowed disabled:opacity-50`}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Max queue wait (s)</label>
+              <input
+                type="number"
+                min={0}
+                max={3600}
+                value={(runtime ?? data.runtime).rate_limit_max_wait_sec}
+                onChange={e => patchRuntime({ rate_limit_max_wait_sec: Number(e.target.value) || 0 })}
+                className={inputCls}
+              />
+            </div>
+          </div>
+          <p className="text-[11px] leading-relaxed text-text-muted">
+            <strong className="font-medium text-text-secondary">Unlimited</strong> turns the cap off. Otherwise upstream calls over the limit wait for the 60-second window to free a slot, then are released; a request waiting longer than the max wait fails with 429.
+          </p>
+
+          <div className="flex justify-end">
+            <button
+              onClick={saveRuntime}
+              disabled={busy !== null || !runtimeDraft}
+              className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Client integration</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Remove the env/config entries key-router wrote, so Claude Code or Codex goes back to its own
+            account (e.g. a paid subscription) instead of the proxy.
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          {([
+            { id: 'claude-code' as const, label: 'Claude Code', configured: data.integrations.claude_code.configured, detail: '~/.claude/settings.json' },
+            { id: 'codex' as const, label: 'Codex', configured: data.integrations.codex.configured, detail: '~/.codex/config.toml' },
+          ]).map(row => (
+            <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface-850 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-text-primary">{row.label}</p>
+                <p className="mt-0.5 text-[11px] text-text-muted">
+                  {row.configured ? `Routing through key-router · ${row.detail}` : `Not routed through key-router · ${row.detail}`}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
+                  row.configured
+                    ? 'border-brand/30 bg-brand/10 text-brand'
+                    : 'border-border bg-surface-900 text-text-muted'
+                }`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${row.configured ? 'bg-brand' : 'bg-text-muted'}`} />
+                  {row.configured ? 'Connected' : 'Removed'}
+                </span>
+                <button
+                  onClick={() => removeIntegration(row.id, row.label)}
+                  disabled={busy !== null || !row.configured}
+                  className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Remove key-router
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       </div>
 

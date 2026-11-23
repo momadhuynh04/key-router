@@ -5,7 +5,10 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from config import secrets as secrets_store
+from config import runtime_settings
+from config.codex_config import codex_configured, remove_codex_env_var, uninstall_codex_config
 from config.custom_providers import get_api_key_for_provider, load_custom_providers
+from proxy.server_helpers import claude_code_configured, uninstall_claude_code
 
 router = APIRouter()
 
@@ -33,6 +36,12 @@ class BaseUrlValue(BaseModel):
 
 class WebSearchValue(BaseModel):
     value: str
+
+
+class RuntimeValue(BaseModel):
+    stream_mode: str
+    rate_limit_rpm: int
+    rate_limit_max_wait_sec: int
 
 
 def _settings_dto() -> Dict[str, Any]:
@@ -75,6 +84,11 @@ def _settings_dto() -> Dict[str, Any]:
         "keys": keys,
         "base_urls": base_urls,
         "web_search": {"searxng_url": secrets_store.get_searxng_url()},
+        "runtime": runtime_settings.get_runtime(),
+        "integrations": {
+            "claude_code": {"configured": claude_code_configured()},
+            "codex": {"configured": codex_configured()},
+        },
         "secrets_path": "secrets.json",
     }
 
@@ -163,4 +177,30 @@ async def set_web_search(body: WebSearchValue):
 @router.delete("/api/settings/web-search")
 async def reset_web_search():
     secrets_store.delete_searxng_url()
+    return _settings_dto()
+
+
+@router.put("/api/settings/runtime")
+async def set_runtime(body: RuntimeValue):
+    try:
+        runtime_settings.set_runtime({
+            "stream_mode": body.stream_mode,
+            "rate_limit_rpm": body.rate_limit_rpm,
+            "rate_limit_max_wait_sec": body.rate_limit_max_wait_sec,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _settings_dto()
+
+
+@router.delete("/api/settings/integrations/{target}")
+async def uninstall_integration(target: str):
+    """Point a client back at its own account instead of the proxy."""
+    if target == "claude-code":
+        uninstall_claude_code()
+    elif target == "codex":
+        uninstall_codex_config()
+        remove_codex_env_var()
+    else:
+        raise HTTPException(status_code=404, detail=f"Unknown integration '{target}'")
     return _settings_dto()

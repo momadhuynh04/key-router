@@ -141,6 +141,93 @@ def setup_codex_config(
     return changed
 
 
+def _read_toml(path: str) -> Dict[str, Any]:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def codex_configured(config_path: Optional[str] = None) -> bool:
+    """True while Codex's config still routes through this proxy."""
+    data = _read_toml(config_path or get_codex_config_path())
+    if data.get("model_provider") == KEY_ROUTER_PROVIDER_ID:
+        return True
+    providers = data.get("model_providers")
+    return isinstance(providers, dict) and KEY_ROUTER_PROVIDER_ID in providers
+
+
+def uninstall_codex_config(config_path: Optional[str] = None) -> bool:
+    """Drop key-router's provider entry and restore Codex's own default provider.
+
+    Everything else in config.toml is preserved.
+    """
+    path = config_path or get_codex_config_path()
+    data = _read_toml(path)
+    changed = False
+    providers = data.get("model_providers")
+    if isinstance(providers, dict) and KEY_ROUTER_PROVIDER_ID in providers:
+        providers.pop(KEY_ROUTER_PROVIDER_ID, None)
+        if not providers:
+            data.pop("model_providers", None)
+        changed = True
+    if data.get("model_provider") == KEY_ROUTER_PROVIDER_ID:
+        data.pop("model_provider", None)
+        changed = True
+    if changed:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        content = _dump_toml(data)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content + "\n" if content else "")
+    return changed
+
+
+def remove_codex_env_var(home: Optional[str] = None) -> List[str]:
+    """Undo `persist_codex_env_var` so the placeholder key stops being exported."""
+    applied: List[str] = []
+    home = home or os.path.expanduser("~")
+    system = platform.system()
+
+    if system == "Linux":
+        conf_path = os.path.join(home, ".config", "environment.d", "key-router.conf")
+        try:
+            if os.path.exists(conf_path):
+                with open(conf_path, "r", encoding="utf-8") as f:
+                    existing = f.read()
+                if existing.strip() == f"{API_KEY_ENV}={API_KEY_VALUE}":
+                    os.remove(conf_path)
+                    applied.append(conf_path)
+        except OSError:
+            pass
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "unset-environment", API_KEY_ENV],
+                capture_output=True, timeout=10,
+            )
+        except Exception:
+            pass
+    elif system == "Windows":
+        try:
+            subprocess.run(["reg", "delete", r"HKCU\Environment", "/v", API_KEY_ENV, "/f"],
+                           capture_output=True, timeout=15)
+            applied.append("reg")
+        except Exception:
+            pass
+        os.environ.pop(API_KEY_ENV, None)
+    else:  # macOS
+        try:
+            subprocess.run(["launchctl", "unsetenv", API_KEY_ENV],
+                           capture_output=True, timeout=10)
+            applied.append("launchctl")
+        except Exception:
+            pass
+
+    return applied
+
+
 def persist_codex_env_var(home: Optional[str] = None) -> List[str]:
     """
     Make API_KEY_ENV visible to GUI apps so the Codex VS Code extension works

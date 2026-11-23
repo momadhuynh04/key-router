@@ -92,13 +92,89 @@ def _proxy_env() -> dict:
     }
 
 def _setup_claude_env():
-    claude_settings_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
-    return _safe_merge_json(claude_settings_path, {
+    return _safe_merge_json(claude_settings_path(), {
         "env": {
             "ANTHROPIC_BASE_URL": PROXY_URL,
             "ANTHROPIC_API_KEY": "key-router"
         }
     })
+
+
+def claude_settings_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+
+
+def _read_json_file(path):
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json_file(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def claude_code_configured() -> bool:
+    """True when Claude Code's settings still point at this proxy."""
+    env = _read_json_file(claude_settings_path()).get("env")
+    if not isinstance(env, dict):
+        return False
+    return str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/") == PROXY_URL
+
+
+def _remove_ide_login_override():
+    """Drop `claudeCode.disableLoginPrompt` so the extension's own login prompt works again."""
+    removed = []
+    for ide in IDE_DEFINITIONS:
+        path = _get_ide_settings_path(ide["config_dir"])
+        data = _read_json_file(path)
+        if data.get("claudeCode.disableLoginPrompt") is True:
+            data.pop("claudeCode.disableLoginPrompt", None)
+            try:
+                _write_json_file(path, data)
+            except OSError:
+                continue
+            removed.append(path)
+    return removed
+
+
+def uninstall_claude_code(settings_path=None):
+    """Remove the env entries key-router added to Claude Code's settings.
+
+    Only values that still point at this proxy are touched, so a user's own
+    ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY survive untouched.
+    """
+    path = settings_path or claude_settings_path()
+    data = _read_json_file(path)
+    env = data.get("env")
+    removed = []
+    if isinstance(env, dict):
+        if str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/") == PROXY_URL:
+            env.pop("ANTHROPIC_BASE_URL", None)
+            removed.append("ANTHROPIC_BASE_URL")
+        if env.get("ANTHROPIC_API_KEY") == "key-router":
+            env.pop("ANTHROPIC_API_KEY", None)
+            removed.append("ANTHROPIC_API_KEY")
+        if not env:
+            data.pop("env", None)
+    if removed:
+        _write_json_file(path, data)
+    return {
+        "changed": bool(removed),
+        "settings_path": path,
+        "removed": removed,
+        "ide_settings": _remove_ide_login_override(),
+    }
 
 def _setup_ide_settings(config_dir):
     settings_path = _get_ide_settings_path(config_dir)

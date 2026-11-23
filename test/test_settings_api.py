@@ -135,3 +135,46 @@ def test_web_search_roundtrip(client):
 def test_web_search_url_validation(client):
     assert client.put("/api/settings/web-search", json={"value": "not-a-url"}).status_code == 400
     assert client.put("/api/settings/web-search", json={"value": "   "}).status_code == 400
+
+
+def test_runtime_settings_roundtrip(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "config.runtime_settings._get_config_path", lambda: str(tmp_path / "runtime-config.json")
+    )
+
+    data = client.get("/api/settings").json()
+    assert data["runtime"] == {
+        "stream_mode": "retry",
+        "rate_limit_rpm": 0,
+        "rate_limit_max_wait_sec": 120,
+    }
+
+    response = client.put("/api/settings/runtime", json={
+        "stream_mode": "stream",
+        "rate_limit_rpm": 40,
+        "rate_limit_max_wait_sec": 30,
+    })
+
+    assert response.status_code == 200
+    assert response.json()["runtime"] == {
+        "stream_mode": "stream",
+        "rate_limit_rpm": 40,
+        "rate_limit_max_wait_sec": 30,
+    }
+    assert client.get("/api/settings").json()["runtime"]["rate_limit_rpm"] == 40
+
+
+def test_runtime_settings_validation(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "config.runtime_settings._get_config_path", lambda: str(tmp_path / "runtime-config.json")
+    )
+
+    assert client.put("/api/settings/runtime", json={
+        "stream_mode": "turbo", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 0,
+    }).status_code == 400
+    assert client.put("/api/settings/runtime", json={
+        "stream_mode": "retry", "rate_limit_rpm": -1, "rate_limit_max_wait_sec": 0,
+    }).status_code == 400
+    assert client.put("/api/settings/runtime", json={
+        "stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 99999,
+    }).status_code == 400
