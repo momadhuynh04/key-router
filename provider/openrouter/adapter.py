@@ -79,10 +79,11 @@ class OpenRouterAnthropicProvider(BaseProvider):
 
     async def translate_request(self, anthropic_request: AnthropicRequest) -> Dict[str, Any]:
         body = anthropic_request.model_dump(exclude_none=True)
+        body.pop("extra_body", None)
         body["model"] = self.target_model
         self._sanitize_tools(body)
         if "dots" in self.target_model.lower():
-            body["extra_body"] = body.get("extra_body", {})
+            body.pop("extra_body", None)
             body.setdefault("chat_template_kwargs", {})["enable_thinking"] = body.get("thinking", {}).get("type") == "enabled" if isinstance(body.get("thinking"), dict) else False
             if anthropic_request.max_tokens and anthropic_request.max_tokens < 8192:
                 body["max_tokens"] = 16384

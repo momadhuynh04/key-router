@@ -1010,17 +1010,18 @@ async def anthropic_events_to_responses_stream(
 
 AGENTIC_NUDGE = (
     "CRITICAL: You are an autonomous coding agent. If you intend to inspect, "
-    "run, create or change files, you MUST emit the corresponding tool call "
-    "in this reply. Do NOT describe what you are about to do and stop — act by "
-    "calling the tool now. Use exec_command or apply_patch; never output "
-    "tool calls as plain text (no <tool_call>, no functions.exec:)."
+    "run, create or change anything, you MUST emit the corresponding tool call "
+    "in this reply. Do NOT describe what you are about to do and stop — call the "
+    "tool now and keep working until the task is fully done. Never output tool "
+    "calls as plain text (no <tool_call>, no functions.exec:)."
 )
 
 _INTENT_RE = re.compile(
     r"(?i)\b("
     r"i'll|i will|i'm going to|let me|shall i|may i|"
     r"để mình|mình sẽ|mình đang|mình thử|tôi sẽ|tôi đang|cho mình|"
-    r"bắt đầu|khám phá|xem thử|chạy thử|demo"
+    r"bắt đầu|khám phá|xem thử|chạy thử|demo|"
+    r"tiếp tục|tiếp theo|làm tiếp|chạy tiếp|mình tiếp|tôi tiếp|giờ mình|giờ tôi|continuing"
     r")\b"
 )
 

@@ -100,3 +100,54 @@ async def test_openai_stream_tool_calls(mock_stream):
     assert events[5].data["delta"]["stop_reason"] == "tool_use"
     
     assert events[6].event == "message_stop"
+
+
+@pytest.mark.asyncio
+@patch('httpx.AsyncClient.stream')
+async def test_openai_stream_raises_on_error_payload(mock_stream):
+    class MockStreamContextManager:
+        async def __aenter__(self):
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+
+            async def aiter_lines():
+                yield 'data: {"error": {"message": "rate limit exceeded for model", "type": "rate_limit"}}'
+
+            mock_response.aiter_lines = aiter_lines
+            return mock_response
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    mock_stream.return_value = MockStreamContextManager()
+    provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="test")
+
+    with pytest.raises(RuntimeError, match="rate limit exceeded"):
+        async for _event in provider.stream({"messages": []}):
+            pass
+
+
+@pytest.mark.asyncio
+@patch('httpx.AsyncClient.stream')
+async def test_openai_stream_raises_on_empty_stream(mock_stream):
+    class MockStreamContextManager:
+        async def __aenter__(self):
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+
+            async def aiter_lines():
+                if False:
+                    yield ""
+
+            mock_response.aiter_lines = aiter_lines
+            return mock_response
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    mock_stream.return_value = MockStreamContextManager()
+    provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="test")
+
+    with pytest.raises(RuntimeError, match="without sending any data"):
+        async for _event in provider.stream({"messages": []}):
+            pass

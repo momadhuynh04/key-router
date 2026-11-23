@@ -8,9 +8,10 @@ def _sanitize(msg: str, limit: int = 2000) -> str:
 
 
 def anthropic_error(status_code: int, message: str) -> JSONResponse:
+    error_type = "rate_limit_error" if status_code == 429 else "api_error"
     return JSONResponse(
         status_code=status_code,
-        content={"type": "error", "error": {"type": "api_error", "message": _sanitize(message)}},
+        content={"type": "error", "error": {"type": error_type, "message": _sanitize(message)}},
     )
 
 

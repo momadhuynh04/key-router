@@ -4,6 +4,8 @@ from unittest.mock import patch, MagicMock
 from provider.openai_base import (
     _anthropic_content_to_openai,
     _openai_tool_calls_to_anthropic,
+    _repair_tool_call_pairing,
+    NO_TOOL_RESULT,
     OpenAIBaseProvider
 )
 from models.anthropic import AnthropicRequest, Message, Thinking
@@ -80,6 +82,70 @@ def test_anthropic_content_to_openai_tool_result():
     # The output should have stripped "toolu_" prefix
     assert result[0]["tool_call_id"] == "xyz789"
     assert result[0]["content"] == "Sunny, 20C"
+
+def test_user_text_follows_tool_messages():
+    """A user turn carrying text plus a tool_result must not sit between the
+    assistant tool_calls message and its tool message (OpenAI rejects that)."""
+    content = [
+        {"type": "text", "text": "<system-reminder>interrupted</system-reminder>"},
+        {"type": "tool_result", "tool_use_id": "toolu_xyz789", "content": "done"},
+    ]
+    result = _anthropic_content_to_openai("user", content)
+    assert [m["role"] for m in result] == ["tool", "user"]
+    assert result[0]["tool_call_id"] == "xyz789"
+    assert result[1]["content"] == "<system-reminder>interrupted</system-reminder>"
+
+
+def test_tool_result_images_are_kept_as_user_message():
+    content = [{
+        "type": "tool_result",
+        "tool_use_id": "toolu_img",
+        "content": [
+            {"type": "text", "text": "Read image"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}},
+        ],
+    }]
+    result = _anthropic_content_to_openai("user", content)
+    assert [m["role"] for m in result] == ["tool", "user"]
+    assert result[0]["content"] == "Read image"
+    parts = result[1]["content"]
+    assert parts[0] == {"type": "text", "text": "[images returned by tool call]"}
+    assert parts[1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+
+
+def test_repair_tool_call_pairing_adds_missing_result():
+    messages = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "x", "arguments": "{}"}}]},
+        {"role": "user", "content": "[Request interrupted by user for tool use]"},
+    ]
+    repaired = _repair_tool_call_pairing(messages)
+    assert [m["role"] for m in repaired] == ["user", "assistant", "tool", "user"]
+    assert repaired[2]["tool_call_id"] == "a"
+    assert repaired[2]["content"] == NO_TOOL_RESULT
+
+
+def test_repair_tool_call_pairing_drops_orphan_tool_message():
+    messages = [
+        {"role": "tool", "tool_call_id": "ghost", "content": "stale"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert _repair_tool_call_pairing(messages) == [{"role": "user", "content": "hi"}]
+
+
+def test_repair_tool_call_pairing_fills_the_gap_before_user_text():
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "y", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "user", "content": "continue"},
+    ]
+    repaired = _repair_tool_call_pairing(messages)
+    assert [m["role"] for m in repaired] == ["assistant", "tool", "tool", "user"]
+    assert repaired[2]["tool_call_id"] == "b"
+
 
 def test_openai_tool_calls_to_anthropic():
     tool_calls = [{
@@ -336,3 +402,47 @@ def test_anthropic_request_with_thinking():
     assert req.thinking.type == "enabled"
     assert req.thinking.budget_tokens == 4000
 
+
+
+@pytest.mark.asyncio
+async def test_deepseek_body_never_sends_extra_body():
+    provider = OpenAIBaseProvider(
+        base_url="http://test", api_key="test", target_model="nvidia-nim/deepseek-ai/deepseek-v4.1-flash"
+    )
+    request = AnthropicRequest(model="claude", messages=[Message(role="user", content="hi")], max_tokens=16)
+
+    body = await provider.translate_request(request)
+
+    assert "extra_body" not in body
+    assert body["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_nemotron_body_never_sends_extra_body():
+    provider = OpenAIBaseProvider(
+        base_url="http://test", api_key="test", target_model="nvidia/nemotron-3-ultra-550b-a55b"
+    )
+    request = AnthropicRequest(model="claude", messages=[Message(role="user", content="hi")], max_tokens=16)
+
+    body = await provider.translate_request(request)
+
+    assert "extra_body" not in body
+    assert body["enable_thinking"] is False
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_native_body_drops_extra_body():
+    from provider.openrouter.adapter import OpenRouterAnthropicProvider
+
+    provider = OpenRouterAnthropicProvider(target_model="dots/whatever")
+    request = AnthropicRequest.model_validate({
+        "model": "claude",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_body": {"foo": "bar"},
+    })
+
+    body = await provider.translate_request(request)
+
+    assert "extra_body" not in body

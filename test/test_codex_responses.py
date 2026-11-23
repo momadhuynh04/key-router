@@ -707,6 +707,8 @@ def test_narration_detection():
     assert looks_like_action_narration("I'll explore the project structure.")
     assert looks_like_action_narration("Để mình chạy thử tool nha.")
     assert looks_like_action_narration("Mình đang demo cho bạn đây.")
+    assert looks_like_action_narration("Đã xong đoạn 1.1.2. Mình tiếp tục dịch các đoạn tiếp theo.")
+    assert looks_like_action_narration("Giờ mình chuyển sang phần 1.1.3.")
     assert not looks_like_action_narration("The answer is 4.")
     assert not looks_like_action_narration("")
 

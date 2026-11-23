@@ -22,6 +22,7 @@ def _anthropic_content_to_openai(role: str, content: Any) -> List[Dict[str, Any]
     text_parts: List[str] = []
     thinking_parts: List[str] = []
     image_parts: List[Dict[str, Any]] = []
+    tool_images: List[Dict[str, Any]] = []
     tool_calls: List[Dict[str, Any]] = []
 
     for block in content:
@@ -51,9 +52,17 @@ def _anthropic_content_to_openai(role: str, content: Any) -> List[Dict[str, Any]
         elif block_type == "tool_result":
             result_content = block.get("content", "")
             if isinstance(result_content, list):
-                result_content = "\n".join(
-                    c.get("text", "") for c in result_content if c.get("type") == "text"
-                )
+                result_texts: List[str] = []
+                for part in result_content:
+                    if part.get("type") == "text":
+                        result_texts.append(part.get("text", ""))
+                    elif part.get("type") == "image":
+                        # OpenAI tool messages are text-only; the image is attached as a
+                        # follow-up user message so the model can actually see it.
+                        url = anthropic_block_to_image_url(part)
+                        if url:
+                            tool_images.append({"type": "image_url", "image_url": {"url": url}})
+                result_content = "\n".join(result_texts)
             raw_id = block.get("tool_use_id", "")
             tc_id = raw_id[6:] if raw_id.startswith("toolu_") else raw_id
             messages.append({
@@ -71,18 +80,65 @@ def _anthropic_content_to_openai(role: str, content: Any) -> List[Dict[str, Any]
         if tool_calls:
             msg["tool_calls"] = tool_calls
         messages.insert(0, msg)
-    elif role == "user" and (text_parts or thinking_parts or image_parts):
-        content = "\n".join(text_parts or thinking_parts)
-        if image_parts:
-            parts: List[Dict[str, Any]] = []
-            if content:
-                parts.append({"type": "text", "text": content})
-            parts.extend(image_parts)
-            messages.insert(0, {"role": "user", "content": parts})
-        else:
-            messages.insert(0, {"role": "user", "content": content})
+    elif role == "user":
+        content_text = "\n".join(text_parts or thinking_parts)
+        parts: List[Dict[str, Any]] = []
+        if content_text:
+            parts.append({"type": "text", "text": content_text})
+        parts.extend(image_parts)
+        parts.extend(tool_images)
+        if parts:
+            # Tool messages must stay directly after the assistant `tool_calls`
+            # message, so any user text/images follow them.
+            if len(parts) == 1 and parts[0]["type"] == "text":
+                messages.append({"role": "user", "content": content_text})
+            else:
+                if tool_images and not content_text:
+                    parts.insert(0, {"type": "text", "text": "[images returned by tool call]"})
+                messages.append({"role": "user", "content": parts})
 
     return messages
+
+
+NO_TOOL_RESULT = "[no result: the tool call did not complete]"
+
+
+def _repair_tool_call_pairing(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Make the history satisfiable by OpenAI's strict tool-call rules.
+
+    Every assistant `tool_calls` entry must be followed by one `tool` message per
+    id, with nothing in between. Anthropic history can violate both halves: an
+    interrupted tool call never gets a `tool_result`, and a user turn can carry
+    text alongside `tool_result` blocks. Either one makes the upstream reject the
+    whole request ("insufficient tool messages following tool_calls message").
+    """
+    repaired: List[Dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            if message.get("role") != "tool":
+                repaired.append(message)
+            continue
+        repaired.append(message)
+        expected: List[str] = []
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            if call_id and call_id not in expected:
+                expected.append(call_id)
+        answered: set[str] = set()
+        while index < len(messages) and messages[index].get("role") == "tool":
+            tool_message = messages[index]
+            index += 1
+            call_id = tool_message.get("tool_call_id")
+            if call_id in expected and call_id not in answered:
+                answered.add(call_id)
+                repaired.append(tool_message)
+        for call_id in expected:
+            if call_id not in answered:
+                repaired.append({"role": "tool", "tool_call_id": call_id, "content": NO_TOOL_RESULT})
+    return repaired
 
 
 def _sanitize_json_schema(node, is_cohere: bool = False):
@@ -181,6 +237,8 @@ class OpenAIBaseProvider(BaseProvider):
             converted = _anthropic_content_to_openai(msg.role, msg.content)
             messages.extend(converted)
 
+        messages = _repair_tool_call_pairing(messages)
+
         body: Dict[str, Any] = {
             "model": self.target_model,
             "messages": messages,
@@ -189,11 +247,11 @@ class OpenAIBaseProvider(BaseProvider):
 
         is_nemotron = "nemotron" in self.target_model.lower()
         if is_nemotron:
-            eb = body.get("extra_body") or {}
-            eb.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
-            eb["enable_thinking"] = False
-            eb["force_nonempty_content"] = True
-            body["extra_body"] = eb
+            # `extra_body` is a LiteLLM SDK concept — sending it as a JSON field makes strict
+            # OpenAI-compatible servers (NVIDIA NIM) reject the whole request.
+            body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+            body["enable_thinking"] = False
+            body["force_nonempty_content"] = True
             if "max_tokens" not in body and not getattr(anthropic_request, "_retry_max_tokens", None):
                 body["max_tokens"] = 8192
             anthropic_request.thinking = None  # type: ignore
@@ -212,7 +270,6 @@ class OpenAIBaseProvider(BaseProvider):
             body["stop"] = anthropic_request.stop_sequences
 
         if not is_nemotron and "deepseek" in self.target_model.lower():
-            body["extra_body"] = {"thinking": {"type": "disabled"}}
             body["thinking"] = {"type": "disabled"}
             body.pop("reasoning_effort", None)
         elif not is_nemotron:
@@ -349,7 +406,12 @@ class OpenAIBaseProvider(BaseProvider):
                 except Exception:
                     pass
             resp.raise_for_status()
-            return await self.translate_response(resp.json())
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("error"):
+                error = payload["error"]
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                raise RuntimeError(f"Upstream error: {message}")
+            return await self.translate_response(payload)
 
     async def stream(self, request_body: Dict[str, Any]) -> AsyncIterator[SSEEvent]:
         request_body["stream"] = True
@@ -373,6 +435,7 @@ class OpenAIBaseProvider(BaseProvider):
         reasoning_buffer = ""
         upstream_finish: str | None = None
         upstream_usage: dict[str, Any] = {}
+        upstream_error: str | None = None
         seen_data = False
 
         if "deepseek" in self.target_model.lower() and "v4" in self.target_model.lower():
@@ -408,6 +471,15 @@ class OpenAIBaseProvider(BaseProvider):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
+
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        error = chunk["error"]
+                        if isinstance(error, dict):
+                            upstream_error = str(error.get("message") or error)
+                        else:
+                            upstream_error = str(error)
+                        log_warn(f"[⚠️] Upstream sent an error inside the SSE stream: {upstream_error[:300]}")
+                        break
 
                     choices = chunk.get("choices", [])
                     if choices:
@@ -513,6 +585,11 @@ class OpenAIBaseProvider(BaseProvider):
 
                     if chunk.get("usage"):
                         upstream_usage = chunk.get("usage", {})
+
+        if upstream_error:
+            raise RuntimeError(f"Upstream error: {upstream_error}")
+        if not seen_data and upstream_finish is None:
+            raise RuntimeError("Upstream closed the stream without sending any data (no choices, no finish_reason)")
 
         if not seen_data or upstream_finish is None:
             log_warn(f"[⚠️] Upstream stream ended without finish_reason (seen_data={seen_data}) model={self.target_model} — will surface as incomplete")
