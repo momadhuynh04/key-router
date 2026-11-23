@@ -223,9 +223,21 @@ The **Settings** tab manages credentials and upstream endpoints:
 - **Web search** — the SearXNG URL that powers the `web_search` tool. Run your own instance
   (`docker run -d --name keyrouter-searxng -p 8888:8080 --restart=always searxng/searxng:latest`)
   and save `http://127.0.0.1:8888`. Without a URL the tool stays off, and the run/answer says so.
+- **Runtime** — *stream mode*: **Buffered + retry** (default) waits for the whole reply so a model
+  that stops mid-task can be retried and in-process web search works; **Stream through** shows the
+  first token immediately but cannot retry and skips web search. *Requests per minute* caps upstream
+  calls (**Unlimited** turns the cap off): extra calls wait for the 60-second window, then are
+  released; anything waiting longer than *Max queue wait* fails with 429. Retries and web-search
+  re-calls count too.
+- **Client integration** — **Remove key-router** for Claude Code or Codex. It deletes only the
+  entries key-router wrote (`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` in `~/.claude/settings.json`
+  while they still point at the proxy; `model_provider` + `[model_providers.key-router]` in
+  `~/.codex/config.toml`; the persisted `KEY_ROUTER_API_KEY`; `claudeCode.disableLoginPrompt`), so a
+  paid Claude/Codex account works again. Your own keys and config keys are left untouched.
 
 Keys and base URLs are read on every provider instantiation, so saving takes effect on the next
-request — no proxy restart. `secrets.json` is gitignored and written atomically with `0600` on POSIX.
+request — no proxy restart. Runtime settings are stored in `config.json::runtime` and are read per
+request for the same reason.
 
 ### 4. Test lab
 
@@ -629,7 +641,7 @@ Tab **Agent launcher**: **Claude Code** mở terminal đã set `ANTHROPIC_BASE_U
 
 **Phát hiện repo** trong Git tool chạy 2 nguồn: liệt kê mọi repo mà token thấy (`owner` / `collaborator` / `organization_member`) và quét `allowed_roots` (depth 3) để tìm bản clone. Repo GitHub có clone trên máy được đánh dấu local; nếu không sẽ hiện **“not found on this machine (or outside allowed roots)”**. Sidebar có search, filter All/Local/Remote/Pinned và ghim repo; roots/depth và refresh nằm trong tab **Settings** của tool. State (cache/pin/recent) lưu ở `.key-router/data/<tool-id>/` (gitignored, ngay trong repo).
 
-**Settings:** tab **Settings** quản lý API key cho OpenRouter / DeepSeek / Google và từng custom provider (lưu `secrets.json`, áp dụng ngay không cần restart; dashboard chỉ thấy preview), Base URL của 3 provider builtin, và **Web search** — URL SearXNG cho tool `web_search` (`docker run -d --name keyrouter-searxng -p 8888:8080 --restart=always searxng/searxng:latest` rồi lưu `http://127.0.0.1:8888`; chưa có URL thì tool tắt hẳn, không scrape Google/Bing). `secrets.json` là nguồn key duy nhất.
+**Settings:** tab **Settings** quản lý API key cho OpenRouter / DeepSeek / Google và từng custom provider (lưu `secrets.json`, áp dụng ngay không cần restart; dashboard chỉ thấy preview), Base URL của 3 provider builtin, và **Web search** — URL SearXNG cho tool `web_search` (`docker run -d --name keyrouter-searxng -p 8888:8080 --restart=always searxng/searxng:latest` rồi lưu `http://127.0.0.1:8888`; chưa có URL thì tool tắt hẳn, không scrape Google/Bing). `secrets.json` là nguồn key duy nhất. Mục **Runtime** trong tab này chỉnh `stream_mode` (**Buffered + retry** mặc định, hoặc **Stream through** không retry/không web search) và rate limit request/phút (tick **Unlimited** để tắt hạn mức; request vượt hạn sẽ chờ rồi được nhả, chờ quá max wait trả 429) — lưu ở `config.json::runtime`, áp dụng ngay. Mục **Client integration** có nút **Remove key-router** cho Claude Code / Codex: chỉ xoá đúng những gì KR đã ghi (`ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` trong `~/.claude/settings.json` khi vẫn trỏ vào proxy, `model_provider` + `[model_providers.key-router]` trong `~/.codex/config.toml`, biến `KEY_ROUTER_API_KEY` đã persist, và `claudeCode.disableLoginPrompt`), để dùng lại tài khoản Claude/Codex trả phí; key và cấu hình riêng của bạn không bị đụng.
 
 **Custom provider:** vào tab **Providers** → **+ Add provider** → điền ID, Base URL (`https://api.xxx/v1`), API key (lưu theo provider ID trong `secrets.json`) → Models. Hoặc CLI `python -m cli add-provider ... --api-key "sk-..."` như bản tiếng Anh.
 

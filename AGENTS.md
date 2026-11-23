@@ -279,17 +279,27 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
 11. **Agentic retry is deliberate.** On `/v1/messages` and `/v1/responses`, with tools
     offered, a premature/truncated/empty/narrating/garbled reply is retried (max 3) with
     `AGENTIC_NUDGE` and a bumped `max_tokens`. `/v1/chat/completions` does **not** retry.
-    Changes here affect every client — test stream and non-stream.
-12. **Bridge must not import `proxy/` or `config/`.** It is intentionally separable.
-13. **Only `cli: "claude"` agents run today.** `bridge/app.py` rejects `cli: "codex"`
+    Changes here affect every client — test stream and non-stream. Claude Code's
+    autocompact turn (`Respond with TEXT ONLY…`) is detected and streamed through with no
+    retry and no web-search injection — retrying a 4 MB summary starves the client. Because
+    a retried turn is buffered, the buffered paths emit `event: ping` every 15 s so the
+    client's stream-stall watchdog does not abort a slow generation.
+12. **OpenAI ingress must keep tool-call pairing.** Anthropic history can hold a tool call
+    with no result (interrupted turn) or carry user text before the `tool_result`, both of
+    which OpenAI rejects with "insufficient tool messages following tool_calls message".
+    `openai_base._repair_tool_call_pairing` fills missing results and drops orphans; user
+    text and images always follow the `tool` messages. Images inside a `tool_result` are
+    forwarded as a follow-up user message (function tool messages are text-only).
+13. **Bridge must not import `proxy/` or `config/`.** It is intentionally separable.
+14. **Only `cli: "claude"` agents run today.** `bridge/app.py` rejects `cli: "codex"`
     turns with a "Phase 2" message; `bridge/registry.py::codex_argv` exists but is unused.
-14. **Tests patch `proxy.server.*`.** Keep the re-export/delegation shims in
+15. **Tests patch `proxy.server.*`.** Keep the re-export/delegation shims in
     `proxy/server.py` and `proxy/server_helpers.py` usage intact.
-15. **Cross-platform is mandatory.** CI runs Ubuntu **and Windows**; avoid POSIX-only
+16. **Cross-platform is mandatory.** CI runs Ubuntu **and Windows**; avoid POSIX-only
     paths, signals, and shell assumptions. Use `pathlib`, `os.replace`, guarded `killpg`.
-16. **Do not edit `venv/`, `webui/node_modules/`, `projects/`, `backup/`, `bridge.log`,
+17. **Do not edit `venv/`, `webui/node_modules/`, `projects/`, `backup/`, `bridge.log`,
     `bridge/state.json`, `.env`, `agents.json`, or `__pycache__/`.**
-17. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
+18. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
     not need the bridge process. Scenarios are `quick-check` (image, HTML, OS/languages, Markdown
     review) and `web-search` (the agent must call `web_search`; the run is judged on the URLs it
     cites, and the check is skipped when SearXNG is not configured). Workdirs are fenced by
@@ -298,11 +308,11 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     `<builtin|custom-provider>/<model>` resolves **directly**, bypassing `config.json` routes, on every
     ingress. Codex gets `--skip-git-repo-check` and `-i <path>` for images; Claude gets image blocks
     through stdin (`--input-format stream-json`).
-18. **Reasoning must survive Responses round-trips.** Anthropic `thinking` blocks become
+19. **Reasoning must survive Responses round-trips.** Anthropic `thinking` blocks become
     Responses `reasoning` items (never assistant text); Codex echoes them back and
     `responses_to_anthropic` re-attaches them to the `tool_use` message. DeepSeek `/anthropic`
     rejects tool turns whose thinking was dropped (`content[].thinking ... must be passed back`).
-19. **Personal tools run as separate loopback processes.**Install goes to the repo's `tools/<id>/`
+20. **Personal tools run as separate loopback processes.**Install goes to the repo's `tools/<id>/`
     root (gitignored). `.key-router/tools.json` is **tracked** (catalog + source repo); runtime
     (`runtime.json`), logs and data are gitignored. A tool's
     credentials live in `secrets.json::tool_keys`, declared by `tool.json` (`"ENV": "tool:<name>"`).
@@ -314,7 +324,7 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     `.key-router/data/<id>/` (created on start) for persistent tool state. Stop must kill the process
     group **and** reap it — a stopped child is a zombie, and `kill(pid, 0)` still succeeds for zombies
     (handled in `proxy/process_utils.py`).
-20. **Web search runs inside the proxy.** Both ingresses always get it. `websearch.enable()` removes a
+21. **Web search runs inside the proxy.** Both ingresses always get it. `websearch.enable()` removes a
     client-declared hosted search tool (and any `WebSearch` call the model emits — Claude Code's own
     tool is permission-gated and would be denied) and adds a real `web_search` function tool;
     `run_stream` / `run_generate` run the tool loop in-process (search → tool_result → re-call), so
@@ -322,6 +332,26 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     Settings → Web search (`secrets.json::web_search.searxng_url`, read per search, so no restart).
     There is no scraper fallback: without the URL the tool is not offered and a call reports it is
     unconfigured. Three searches per turn; the tool is withdrawn after that.
+22. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`)
+    and the request rate limit (`rate_limit_rpm`, `rate_limit_max_wait_sec`) are read per
+    request, so the Settings tab applies without a restart. `"stream"` forwards the upstream
+    stream with no agentic retry and no in-process web search (compaction always streams
+    through). `proxy/rate_limit.py` wraps the provider at every ingress, so retries and
+    web-search re-calls count against the minute window; a call waiting longer than the max
+    wait fails with 429.
+23. **Uninstall restores the client's own account.** `DELETE /api/settings/integrations/{claude-code|codex}`
+    removes only what key-router wrote: `~/.claude/settings.json::env` entries whose base URL is
+    still the proxy (plus `claudeCode.disableLoginPrompt` in IDE settings), and in
+    `~/.codex/config.toml` the `model_provider = "key-router"` line and
+    `[model_providers.key-router]` table, then deletes the persisted `KEY_ROUTER_API_KEY`
+    (environment.d / reg / launchctl). A user's own credentials and unrelated config keys are
+    never touched.
+24. **An upstream error inside an SSE stream is an error, not truncation.** OpenAI-compatible
+    providers can answer HTTP 200 and then emit `{"error": {...}}` (or nothing at all).
+    `openai_base.stream` raises `RuntimeError("Upstream error: …")` for both cases and the
+    routers forward it as `event: error`; never map them to `stop_reason="max_tokens"`, or
+    Claude Code thinks its output-token limit was hit and auto-resumes until it prints a
+    misleading "128000 output token maximum" error.
 
 ---
 
@@ -464,6 +494,7 @@ Do not import `proxy/` or `config/` from a tool.
 | ------- | ------- |
 | `No mapping found for model ...` | `config/model_map.py::resolve`, `config.json::model_mappings` |
 | 400 on multi-turn tool calls / thinking | `provider/openai_base.py`, `provider/deepseekplatform/adapter.py` |
+| 400 `Unsupported parameter(s): extra_body` | `provider/openai_base.py` — `extra_body` is a LiteLLM SDK field, never a JSON body key |
 | Gemini empty response / 400 on tools | `provider/googleaistudio/adapter.py` (schema sanitizing, `thoughtSignature`) |
 | Test lab run fails immediately | `proxy/testlab.py` (CLI in `PATH`, `allowed_roots` fence, image base64/size), `bridge/registry.py` flags |
 | Tool will not start / stays "starting" | `proxy/tools_hub.py` (manifest `start`/`health`, port, env), `.key-router/logs/<id>.log` |
