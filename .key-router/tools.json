@@ -13,6 +13,19 @@
       },
       "health": "/health",
       "installed_at": "2026-11-05T18:56:02"
+    },
+    "docs-tool": {
+      "id": "docs-tool",
+      "name": "Google Docs bridge",
+      "version": "0.1.0",
+      "description": "Read and edit Google Docs from Claude Code, with the document beside the terminal.",
+      "install_dir": "/mnt/Data/ProjectStorage/key-router/tools/docs-tool",
+      "source": {
+        "type": "local",
+        "path": "/mnt/Data/ProjectStorage/key-router/tools/docs-tool"
+      },
+      "health": "/health",
+      "installed_at": "2026-11-06T08:22:31"
     }
   }
 }

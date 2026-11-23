@@ -1,7 +1,7 @@
 {
   "model_mappings": {
-    "codex": "deepseekplatform/deepseek-flash",
-    "claude": "deepseekplatform/deepseek-flash"
+    "codex": "nvidia-nim/z-ai/glm-5.3-flash",
+    "claude": "command-code-openai/deepseek/deepseek-v4.1-flash"
   },
   "ide_detected": {
     "vscode": {
@@ -10,7 +10,7 @@
       "name": "VS Code",
       "config_dir": "Code",
       "supports_claude_extension": true,
-      "last_detected": "2026-11-05T19:03:46.868801"
+      "last_detected": "2026-11-24T03:53:50.653292"
     },
     "vscodium": {
       "binary": "/usr/bin/codium",
@@ -18,7 +18,7 @@
       "name": "VSCodium",
       "config_dir": "VSCodium",
       "supports_claude_extension": true,
-      "last_detected": "2026-11-05T19:03:47.025398"
+      "last_detected": "2026-11-24T03:53:50.886184"
     },
     "cursor": {
       "binary": "/usr/bin/cursor",
@@ -26,14 +26,14 @@
       "name": "Cursor",
       "config_dir": "Cursor",
       "supports_claude_extension": true,
-      "last_detected": "2026-11-05T19:03:47.246901"
+      "last_detected": "2026-11-24T03:53:51.176207"
     }
   },
   "codex_cli_detected": {
     "binary": "/usr/bin/codex",
     "version": "codex-cli 0.149.0",
     "name": "Codex CLI",
-    "last_detected": "2026-11-05T18:56:37.171725"
+    "last_detected": "2026-11-24T03:49:26.102039"
   },
   "custom_providers": {
     "command-code-openai": {
@@ -58,16 +58,28 @@
         }
       ]
     },
-    "deepseek-anthropic-route": {
-      "id": "deepseek-anthropic-route",
-      "display_name": "Deepseek Anthropic Route",
-      "provider_api": "anthropic",
-      "base_url": "https://api.deepseek.com/anthropic",
+    "nvidia-nim": {
+      "id": "nvidia-nim",
+      "display_name": "nvidia-nim",
+      "provider_api": "openai_compatible",
+      "base_url": "https://integrate.api.nvidia.com/v1",
       "headers": {},
       "models": [
         {
-          "id": "deepseek-flash",
-          "name": "Deepseek Flash",
+          "id": "nvidia/nemotron-3-ultra-550b-a55b",
+          "name": "nvidia/nemotron-3-ultra-550b-a55b",
+          "reasoning": false,
+          "image": false
+        },
+        {
+          "id": "minimaxai/minimax-m3.1-flash",
+          "name": "minimaxai/minimax-m3.1-flash",
+          "reasoning": true,
+          "image": true
+        },
+        {
+          "id": "deepseek-ai/deepseek-v4.1-flash",
+          "name": "deepseek-ai/deepseek-v4.1-flash",
           "reasoning": true,
           "image": true
         }
@@ -76,9 +88,17 @@
   },
   "recent_dirs": [
     "/tmp/test_project",
+    "/mnt/Data/ptit/Network_Intrusion&Cyber_Attack_Detection",
+    "/mnt/Data/rikkei/testserver",
+    "/mnt/Data/ptit/AirQualitySupervisionSystem",
+    "/mnt/Data/rikkei/MiniAPI",
     "/mnt/Data/ProjectStorage/ttuploader",
     "/mnt/Data/ProjectStorage/probrowser",
-    "/mnt/Data/ProjectStorage/simplevg-studio",
-    "/mnt/Data/rikkei/MiniAPI"
-  ]
+    "/mnt/Data/ProjectStorage/simplevg-studio"
+  ],
+  "runtime": {
+    "stream_mode": "stream",
+    "rate_limit_rpm": 36,
+    "rate_limit_max_wait_sec": 120
+  }
 }
