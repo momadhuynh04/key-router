@@ -4,6 +4,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from config.logging import logger, log_error
 from models.openai_compat import OpenAIRequest
 from proxy.router import provider_router
+from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.errors import openai_error
 from proxy.openai_ingress import openai_chat_to_anthropic, anthropic_response_to_openai_chat, anthropic_events_to_openai_stream, openai_error_line
 
@@ -15,7 +16,7 @@ async def handle_chat_completions(request: OpenAIRequest):
     logger.info(f"[🤖] Received request from OpenAI-compatible client (Codex) for model: {request.model}")
     try:
         anthropic_request = openai_chat_to_anthropic(request)
-        provider = provider_router.get_provider_for_openai(anthropic_request.model)
+        provider = rate_limited(provider_router.get_provider_for_openai(anthropic_request.model))
         provider_request_body = await provider.translate_request(anthropic_request)
 
         if request.stream:
@@ -25,6 +26,9 @@ async def handle_chat_completions(request: OpenAIRequest):
                         provider.stream(provider_request_body), request.model
                     ):
                         yield line
+                except RateLimitError as e:
+                    yield openai_error_line(str(e))
+                    yield "data: [DONE]\n\n"
                 except httpx.HTTPStatusError as e:
                     error_detail = e.response.text if hasattr(e, 'response') else str(e)
                     error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
@@ -41,6 +45,8 @@ async def handle_chat_completions(request: OpenAIRequest):
             response = await provider.generate(provider_request_body)
             return anthropic_response_to_openai_chat(response, request.model)
 
+    except RateLimitError as e:
+        return openai_error(429, str(e))
     except httpx.HTTPStatusError as e:
         error_detail = e.response.text if hasattr(e, 'response') else str(e)
         error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"

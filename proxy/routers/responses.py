@@ -3,7 +3,9 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from config.logging import logger, log_error, log_warn
+from config.runtime_settings import get_runtime
 from models.openai_compat import ResponsesRequest
+from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.router import provider_router
 from proxy import websearch
 from proxy.errors import openai_error
@@ -47,19 +49,42 @@ async def handle_responses(request: ResponsesRequest):
             if isinstance(t, dict) and t.get("name")
         }
         anthropic_request = responses_to_anthropic(request)
-        websearch.enable(anthropic_request, always=True)
+        passthrough = get_runtime()["stream_mode"] == "stream"
+        if not passthrough:
+            websearch.enable(anthropic_request, always=True)
         if flat_tools:
             logger.info(
                 f"[🔧] Codex tools unwrapped: {list(tool_schemas.keys())} "
                 f"| web_search={'on' if getattr(anthropic_request, 'web_search', False) else 'off'}"
             )
-        provider = provider_router.get_provider_for_openai(anthropic_request.model)
+        attempts = 1 if passthrough else AGENTIC_RETRY_ATTEMPTS
+        provider = rate_limited(provider_router.get_provider_for_openai(anthropic_request.model))
         provider_request_body = await provider.translate_request(anthropic_request)
+
+        if request.stream and passthrough:
+            async def event_generator():
+                try:
+                    async for line in anthropic_events_to_responses_stream(
+                        provider.stream(provider_request_body), request.model, tool_schemas
+                    ):
+                        yield line
+                except RateLimitError as e:
+                    yield f'event: response.failed\ndata: {json.dumps({"type": "response.failed", "response": {"error": {"code": "rate_limit_error", "message": str(e)}}})}\n\n'
+                except httpx.HTTPStatusError as e:
+                    error_detail = e.response.text if hasattr(e, 'response') else str(e)
+                    error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
+                    log_error(error_msg)
+                    yield f'event: response.failed\ndata: {json.dumps({"type": "response.failed", "response": {"error": {"code": "api_error", "message": error_msg}}})}\n\n'
+                except Exception as e:
+                    log_error(str(e)[:2000])
+                    yield f'event: response.failed\ndata: {json.dumps({"type": "response.failed", "response": {"error": {"code": "api_error", "message": str(e)[:2000]}}})}\n\n'
+
+            return StreamingResponse(event_generator(), media_type="text/event-stream")
 
         if request.stream:
             async def event_generator():
                 nonlocal provider_request_body
-                for attempt in range(AGENTIC_RETRY_ATTEMPTS):
+                for attempt in range(attempts):
                     events_buffer = []
                     try:
                         if getattr(anthropic_request, "web_search", False):
@@ -69,6 +94,9 @@ async def handle_responses(request: ResponsesRequest):
                         else:
                             async for ev in provider.stream(provider_request_body):
                                 events_buffer.append(ev)
+                    except RateLimitError as e:
+                        yield f'event: response.failed\ndata: {json.dumps({"type": "response.failed", "response": {"error": {"code": "rate_limit_error", "message": str(e)}}})}\n\n'
+                        return
                     except httpx.HTTPStatusError as e:
                         error_detail = e.response.text if hasattr(e, 'response') else str(e)
                         error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
@@ -122,7 +150,7 @@ async def handle_responses(request: ResponsesRequest):
 
             return StreamingResponse(event_generator(), media_type="text/event-stream")
         else:
-            for attempt in range(AGENTIC_RETRY_ATTEMPTS):
+            for attempt in range(attempts):
                 if getattr(anthropic_request, "web_search", False):
                     response = await websearch.run_generate(
                         provider, anthropic_request, provider_request_body
@@ -149,6 +177,8 @@ async def handle_responses(request: ResponsesRequest):
                 ).strip()
                 provider_request_body = await provider.translate_request(anthropic_request)
 
+    except RateLimitError as e:
+        return openai_error(429, str(e))
     except httpx.HTTPStatusError as e:
         error_detail = e.response.text if hasattr(e, 'response') else str(e)
         error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"

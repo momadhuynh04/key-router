@@ -1,9 +1,13 @@
+import asyncio
 import httpx
 import json
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from config.logging import logger, log_error, log_warn
+from config.runtime_settings import get_runtime
 from models.anthropic import AnthropicRequest
+from models.events import SSEEvent
+from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.router import provider_router
 from proxy import websearch
 from proxy.errors import anthropic_error
@@ -71,17 +75,177 @@ def _strip_thinking_display(request: AnthropicRequest) -> None:
         extra.pop("display", None)
 
 
+_DROPPED_BLOCK_TYPES = {"redacted_thinking"}
+
+
+def _strip_redacted_blocks(events: list[SSEEvent]) -> list[SSEEvent]:
+    """Remove `redacted_thinking` blocks from an Anthropic SSE stream, renumbering indices.
+
+    OpenRouter's stealth models answer with opaque `redacted_thinking` blocks on every
+    turn. Claude Code's transcript renderer has no branch for them (it prints
+    "Unsupported content type: redacted_thinking") and their base64 payloads get echoed
+    back in each follow-up request, inflating the context for no benefit. Clients index
+    content blocks positionally, so surviving blocks must be renumbered after a drop.
+    """
+    dropped: set[int] = set()
+    out: list[SSEEvent] = []
+    for ev in events:
+        event_type = ev.data.get("type")
+        if event_type == "content_block_start":
+            index = ev.data.get("index", 0)
+            if ev.data.get("content_block", {}).get("type") in _DROPPED_BLOCK_TYPES:
+                dropped.add(index)
+                continue
+        elif event_type in ("content_block_delta", "content_block_stop"):
+            index = ev.data.get("index", 0)
+            if index in dropped:
+                continue
+        else:
+            out.append(ev)
+            continue
+        shift = sum(1 for d in dropped if d < index)
+        if shift:
+            ev = SSEEvent(event=ev.event, data={**ev.data, "index": index - shift})
+        out.append(ev)
+    return out
+
+
+def _drop_redacted_content(content: list) -> list:
+    return [block for block in content if block.get("type") not in _DROPPED_BLOCK_TYPES]
+
+
+# Claude Code's autocompact/summarize turn reuses this endpoint. Its prompt demands a
+# text-only summary, so the agentic retry must not treat it as a stalled agent turn —
+# retrying a 4 MB summarization request three times starves the client (it aborts a
+# stream that sends no bytes for 5 minutes).
+_COMPACTION_MARKERS = (
+    "Respond with TEXT ONLY. Do NOT call any tools",
+    "create a detailed summary of the conversation so far",
+)
+
+
+def _last_user_text(request: AnthropicRequest) -> str:
+    for message in reversed(request.messages or []):
+        if message.role != "user":
+            continue
+        content = message.content
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(
+                block.get("text", "") for block in content if isinstance(block, dict)
+            )
+        return ""
+    return ""
+
+
+def _is_compaction_request(request: AnthropicRequest) -> bool:
+    text = _last_user_text(request)
+    return any(marker in text for marker in _COMPACTION_MARKERS)
+
+
+STREAM_KEEPALIVE_SECONDS = 15.0
+
+
+async def _collect_attempt(provider, body, buf: list, state: dict):
+    """Collect one upstream attempt into `buf`, yielding SSE pings while it runs.
+
+    The proxy buffers a turn so it can retry, which means the client sees zero bytes
+    until generation finishes. Claude Code aborts a silent stream after a few minutes
+    ("[Stall] stream_idle_partial"), so slow turns need a heartbeat to stay alive.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def _produce():
+        try:
+            async for event in provider.stream(body):
+                await queue.put(("event", event))
+        except Exception as exc:
+            await queue.put(("error", exc))
+        finally:
+            await queue.put(("done", None))
+
+    task = asyncio.create_task(_produce())
+    try:
+        while True:
+            try:
+                kind, item = await asyncio.wait_for(queue.get(), STREAM_KEEPALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield 'event: ping\ndata: {"type": "ping"}\n\n'
+                continue
+            if kind == "event":
+                buf.append(item)
+                if (
+                    item.data.get("type") == "message_delta"
+                    and item.data.get("delta", {}).get("stop_reason") == "max_tokens"
+                ):
+                    state["truncated"] = True
+            elif kind == "error":
+                raise item
+            else:
+                return
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+async def _await_with_pings(coro, holder: dict):
+    """Await a buffered coroutine, yielding SSE pings so the client keeps the stream."""
+    task = asyncio.create_task(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=STREAM_KEEPALIVE_SECONDS)
+            if done:
+                holder["value"] = task.result()
+                return
+            yield 'event: ping\ndata: {"type": "ping"}\n\n'
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+async def _forward_stream(events):
+    """Forward an upstream stream chunk by chunk, dropping redacted_thinking blocks."""
+    dropped: set[int] = set()
+    async for event in events:
+        data = event.data
+        event_type = data.get("type")
+        if event_type == "content_block_start":
+            index = data.get("index", 0)
+            if data.get("content_block", {}).get("type") in _DROPPED_BLOCK_TYPES:
+                dropped.add(index)
+                continue
+        elif event_type in ("content_block_delta", "content_block_stop"):
+            index = data.get("index", 0)
+            if index in dropped:
+                continue
+        if dropped and event_type in ("content_block_start", "content_block_delta", "content_block_stop"):
+            shift = sum(1 for d in dropped if d < data.get("index", 0))
+            if shift:
+                event = SSEEvent(event=event.event, data={**data, "index": data.get("index", 0) - shift})
+        yield event.format()
+
+
 @router.post("/v1/messages")
 async def handle_messages(request: AnthropicRequest):
     logger.info(f"[🚀] Received request from Claude Code for model: {request.model} (tools={len(request.tools or [])} max_tokens={request.max_tokens} stream={request.stream})")
     _fold_system_messages(request)
     _strip_thinking_display(request)
-    websearch.enable(request, always=True)
+    compaction = _is_compaction_request(request)
+    stream_mode = get_runtime()["stream_mode"]
+    passthrough = compaction or stream_mode == "stream"
+    # The in-process web_search loop needs the buffered stream, so it is off in passthrough.
+    if not passthrough:
+        websearch.enable(request, always=True)
     try:
-        provider = provider_router.get_provider_for_anthropic(request.model)
+        provider = rate_limited(provider_router.get_provider_for_anthropic(request.model))
         anthropic_req = request
         provider_request_body = await provider.translate_request(anthropic_req)
-        is_agentic = bool(anthropic_req.tools)
+        is_agentic = bool(anthropic_req.tools) and not passthrough
+        if compaction:
+            logger.info("[📄] Compaction/summarize request — streaming through without agentic retry")
+        elif passthrough:
+            logger.info("[⚡] stream_mode=stream — passing the upstream stream through without retry")
 
         def _is_empty_or_narration(text: str, has_tool_use: bool) -> bool:
             if has_tool_use:
@@ -93,25 +257,50 @@ async def handle_messages(request: AnthropicRequest):
         if request.stream:
             async def event_generator():
                 nonlocal provider_request_body, anthropic_req
+                if passthrough:
+                    try:
+                        async for chunk in _forward_stream(provider.stream(provider_request_body)):
+                            yield chunk
+                    except RateLimitError as e:
+                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "rate_limit_error", "message": {json.dumps(str(e))}}}}}\n\n'
+                    except httpx.HTTPStatusError as e:
+                        error_detail = e.response.text if hasattr(e, 'response') else str(e)
+                        error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
+                        log_error(error_msg)
+                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
+                    except Exception as e:
+                        error_msg = str(e)[:2000]
+                        log_error(error_msg)
+                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
+                    return
                 base_max = anthropic_req.max_tokens
                 for attempt in range(AGENTIC_RETRY_ATTEMPTS):
                     buf: list = []
                     truncated = False
                     try:
                         if getattr(anthropic_req, "web_search", False):
-                            buf = await websearch.run_stream(
-                                provider, anthropic_req, provider_request_body
-                            )
+                            holder: dict = {}
+                            async for chunk in _await_with_pings(
+                                websearch.run_stream(provider, anthropic_req, provider_request_body),
+                                holder,
+                            ):
+                                yield chunk
+                            buf = holder["value"]
                             truncated = any(
                                 ev.data.get("type") == "message_delta"
                                 and ev.data.get("delta", {}).get("stop_reason") == "max_tokens"
                                 for ev in buf
                             )
                         else:
-                            async for ev in provider.stream(provider_request_body):
-                                buf.append(ev)
-                                if ev.data.get("type") == "message_delta" and ev.data.get("delta", {}).get("stop_reason") == "max_tokens":
-                                    truncated = True
+                            state = {"truncated": False}
+                            async for chunk in _collect_attempt(
+                                provider, provider_request_body, buf, state
+                            ):
+                                yield chunk
+                            truncated = state["truncated"]
+                    except RateLimitError as e:
+                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "rate_limit_error", "message": {json.dumps(str(e))}}}}}\n\n'
+                        return
                     except httpx.HTTPStatusError as e:
                         error_detail = e.response.text if hasattr(e, 'response') else str(e)
                         error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
@@ -124,6 +313,7 @@ async def handle_messages(request: AnthropicRequest):
                         yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
                         return
 
+                    buf = _strip_redacted_blocks(buf)
                     saw_stop = any(ev.data.get("type") == "message_stop" for ev in buf)
                     premature = not buf or not saw_stop
                     has_tool = has_native_tool_call(buf)
@@ -188,7 +378,11 @@ async def handle_messages(request: AnthropicRequest):
                         log_warn(f"[⚠️] Claude Code non-stream truncated (max_tokens) — surfacing to client text_preview={_short_preview(text)!r}")
                     elif not has_tool and text and is_agentic:
                         logger.info(f"[📝] Claude Code stop (no tool) sr={response.stop_reason} text_preview={_short_preview(text)!r}")
-                    return response.model_dump(exclude_none=True)
+                    payload = response.model_dump(exclude_none=True)
+                    payload["content"] = _drop_redacted_content(payload.get("content", []))
+                    if not payload["content"]:
+                        payload["content"] = [{"type": "text", "text": ""}]
+                    return payload
                 if truncated:
                     nxt = (getattr(anthropic_req, "_retry_max_tokens", None) or base_max_ns or 4096) * 2
                     nxt = min(nxt, 16384)
@@ -205,6 +399,8 @@ async def handle_messages(request: AnthropicRequest):
                     anthropic_req.system = ((anthropic_req.system or "") + "\n\n" + AGENTIC_NUDGE).strip()
                 provider_request_body = await provider.translate_request(anthropic_req)
 
+    except RateLimitError as e:
+        return anthropic_error(429, str(e))
     except httpx.HTTPStatusError as e:
         error_detail = e.response.text if hasattr(e, 'response') else str(e)
         error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
