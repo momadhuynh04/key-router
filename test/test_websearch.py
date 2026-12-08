@@ -99,7 +99,7 @@ def test_searx_parser_reads_article_results():
 def test_enable_replaces_hosted_search_tool():
     request = _request(tools=[{"type": "web_search_20250305", "name": "web_search"}, _bash_tool()])
     websearch.enable(request)
-    assert [t.get("name") for t in request.tools] == ["Bash", "web_search"]
+    assert [t.get("name") for t in request.tools] == ["Bash", "web_search_xng"]
     assert request.tools[-1]["input_schema"]["required"] == ["query"]
     assert request.web_search is True
 
@@ -114,13 +114,13 @@ def test_enable_keeps_tools_when_client_offers_no_search():
 def test_enable_does_not_duplicate_existing_function_tool():
     request = _request(tools=[websearch.search_tool_definition()], web_search=True)
     websearch.enable(request)
-    assert [t["name"] for t in request.tools] == ["web_search"]
+    assert [t["name"] for t in request.tools] == ["web_search_xng"]
 
 
 def test_enable_always_adds_tool_when_client_declares_nothing():
     request = _request(tools=[_bash_tool()])
     websearch.enable(request, always=True)
-    assert [t["name"] for t in request.tools] == ["Bash", "web_search"]
+    assert [t["name"] for t in request.tools] == ["Bash", "web_search_xng"]
     assert request.web_search is True
 
 
@@ -274,3 +274,104 @@ def test_generate_runs_search_then_answers():
 
     assert response.content == [{"type": "text", "text": "Answer"}]
     assert request.messages[-1].content[0]["content"].startswith('No web results found')
+
+
+def test_citable_url_rejects_relative_and_hostless():
+    assert websearch._is_citable_url("https://www.python.org/downloads/")
+    assert websearch._is_citable_url("http://127.0.0.1:8888/search")
+    assert not websearch._is_citable_url("http:///go/v1/AaJ35_abc")
+    assert not websearch._is_citable_url("/static/app.css")
+    assert not websearch._is_citable_url("")
+    assert not websearch._is_citable_url(None)
+
+
+def test_fetch_results_drops_hostless_urls():
+    html = (
+        '<article class="result"><h3><a href="https://good.example/a">Good</a></h3>'
+        '<p class="content">ok</p></article>'
+        '<article class="result"><h3><a href="http:///go/v1/token">Broken</a></h3>'
+        '<p class="content">bad</p></article>'
+    )
+
+    class _Response:
+        text = html
+        def raise_for_status(self):
+            return None
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            return _Response()
+
+    with patch.object(websearch.httpx, "AsyncClient", lambda **kwargs: _Client()):
+        results = asyncio.run(websearch._fetch_results("q", 5))
+
+    assert [r["url"] for r in results] == ["https://good.example/a"]
+
+
+def test_probe_reports_unconfigured(monkeypatch):
+    monkeypatch.setattr(websearch.secrets_store, "get_searxng_url", lambda: "")
+    status = asyncio.run(websearch.probe())
+    assert status["configured"] is False
+    assert status["ok"] is False
+    assert "Settings" in status["error"]
+
+
+def test_probe_reports_ok_and_dropped(monkeypatch):
+    html = (
+        '<article class="result"><h3><a href="https://good.example/a">Good</a></h3></article>'
+        '<article class="result"><h3><a href="http:///go/v1/token">Broken</a></h3></article>'
+    )
+
+    class _Response:
+        text = html
+        def raise_for_status(self):
+            return None
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            return _Response()
+
+    monkeypatch.setattr(websearch.secrets_store, "get_searxng_url", lambda: "http://searxng.test")
+    with patch.object(websearch.httpx, "AsyncClient", lambda **kwargs: _Client()):
+        status = asyncio.run(websearch.probe())
+
+    assert status["ok"] is True
+    assert status["results"] == 1
+    assert status["dropped"] == 1
+
+
+def test_probe_reports_connection_failure(monkeypatch):
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(websearch.secrets_store, "get_searxng_url", lambda: "http://searxng.test")
+    with patch.object(websearch.httpx, "AsyncClient", lambda **kwargs: _Client()):
+        status = asyncio.run(websearch.probe())
+
+    assert status["ok"] is False
+    assert "connection refused" in status["error"]
+
+
+def test_search_tool_name_is_distinct():
+    assert websearch.SEARCH_TOOL_NAME == "web_search_xng"
+    assert "web_search" in websearch.SEARCH_TOOL_NAMES
+    assert websearch.search_tool_definition()["name"] == "web_search_xng"

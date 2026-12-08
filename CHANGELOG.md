@@ -7,6 +7,24 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ## [Unreleased]
 
+### Changed
+
+- **Web search tool renamed to `web_search_xng`** — the proxy's function tool now names its backend,
+  so it cannot be confused with a client's hosted `web_search` or with Claude Code's own
+  `WebSearch`. `web_search` and `websearch` stay intercepted as aliases, so older prompts and
+  clients keep working.
+
+### Fixed
+
+- **Relative result URLs are dropped** — a SearXNG instance with an engine missing its `base_url`
+  returns `http:///go/v1/<token>` redirect wrappers. They are no longer forwarded to the model as
+  citable sources; the number dropped is logged and surfaced in the dashboard.
+- **Web search status is a real check** — `GET /api/settings/web-search/status` probes the
+  instance (latency, usable results, dropped results, error) and Settings shows **Online** /
+  **Offline** instead of only "configured", with a **Test** button.
+- **Stream mode warning** — Settings now says why `web_search_xng` is not offered while
+  `stream_mode = "stream"` (the in-process search loop needs the buffered stream).
+
 ### Added
 
 - **Image context limit** — long agent sessions accumulated every earlier screenshot until the

@@ -10,7 +10,7 @@
       "name": "VS Code",
       "config_dir": "Code",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T08:21:19.919738"
+      "last_detected": "2026-12-08T09:03:26.182411"
     },
     "vscodium": {
       "binary": "/usr/bin/codium",
@@ -18,7 +18,7 @@
       "name": "VSCodium",
       "config_dir": "VSCodium",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T08:21:20.187999"
+      "last_detected": "2026-12-08T09:03:26.549768"
     },
     "cursor": {
       "binary": "/usr/bin/cursor",
@@ -26,14 +26,14 @@
       "name": "Cursor",
       "config_dir": "Cursor",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T08:21:20.531805"
+      "last_detected": "2026-12-08T09:03:26.988946"
     }
   },
   "codex_cli_detected": {
     "binary": "/usr/bin/codex",
     "version": "codex-cli 0.149.0",
     "name": "Codex CLI",
-    "last_detected": "2026-12-08T07:20:04.563528"
+    "last_detected": "2026-12-08T08:58:24.702366"
   },
   "custom_providers": {
     "command-code-openai": {

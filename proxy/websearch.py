@@ -2,13 +2,13 @@
 
 There is no search-API key and no paid provider: the query goes to a SearXNG
 instance you run yourself (configured in the dashboard, stored in `secrets.json`)
-and the model decides when to search through a normal `web_search` function tool
+and the model decides when to search through a normal `web_search_xng` function tool
 that this proxy intercepts. The client never sees the tool call — it only gets
 the finished answer.
 
 Flow (both ingresses):
 
-    model emits tool_use(web_search, {"query": ...})
+    model emits tool_use(web_search_xng, {"query": ...})
       → proxy runs the search, appends a tool_result to the request
       → proxy re-calls the provider and returns only the final answer
 
@@ -21,6 +21,7 @@ import re
 import time
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 
@@ -29,10 +30,14 @@ from config.logging import log_warn, logger
 from models.anthropic import AnthropicRequest, AnthropicResponse, Message
 from models.events import SSEEvent
 
-SEARCH_TOOL_NAME = "web_search"
-# Claude Code's own WebSearch tool is gated by its permission layer, so a model
-# that calls that name instead of ours would just get denied. Intercept both.
-SEARCH_TOOL_NAMES = {"web_search", "websearch"}
+# The name the model sees. It says SearXNG on purpose: the proxy serves it with
+# its own instance, and a distinct name cannot collide with a client's hosted
+# `web_search` tool or with a function tool the client declares itself.
+SEARCH_TOOL_NAME = "web_search_xng"
+# Names intercepted from a model that calls search some other way. Claude Code's
+# own WebSearch tool is gated by its permission layer, so a model that calls that
+# name would just get denied; `web_search` stays an alias for older prompts.
+SEARCH_TOOL_NAMES = {SEARCH_TOOL_NAME, "web_search", "websearch"}
 MAX_SEARCHES_PER_REQUEST = 3
 MAX_RESULTS = 5
 MAX_CACHE_ENTRIES = 128
@@ -61,9 +66,10 @@ def search_tool_definition() -> Dict[str, Any]:
     return {
         "name": SEARCH_TOOL_NAME,
         "description": (
-            "Search the web for current information. Use it when the answer depends on "
-            "recent events, versions, prices or documentation you are not sure about. "
-            "Returns the top results with title, URL and snippet."
+            "Search the web through the proxy's own SearXNG instance for current "
+            "information. Use it when the answer depends on recent events, versions, "
+            "prices or documentation you are not sure about. Returns the top results "
+            "with title, URL and snippet."
         ),
         "input_schema": {
             "type": "object",
@@ -81,6 +87,19 @@ def is_hosted_search(tool: Dict[str, Any]) -> bool:
     return str(tool.get("type", "")).startswith("web_search")
 
 
+def _is_citable_url(url: str) -> bool:
+    """True for an absolute http(s) URL.
+
+    A SearXNG instance with a misconfigured engine returns redirect wrappers
+    whose host is missing (`http:///go/v1/<token>`). They are not citable and
+    the instance does not serve them either, so they never leave the proxy.
+    """
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 def _is_search_name(name: str) -> bool:
     return str(name or "").strip().lower() in SEARCH_TOOL_NAMES
 
@@ -89,7 +108,7 @@ def enable(anthropic_request: AnthropicRequest, always: bool = False) -> None:
     """Swap a client-declared hosted search tool for the proxy's own function tool.
 
     `always=True` adds it even when the client declares nothing (Codex app builds
-    do not offer `web_search`). Without a configured SearXNG the hosted tool is
+    do not offer search). Without a configured SearXNG the hosted tool is
     still removed — the proxy cannot execute it — but ours is not offered.
     """
     tools = [t for t in (anthropic_request.tools or []) if isinstance(t, dict)]
@@ -159,7 +178,63 @@ async def _fetch_results(query: str, limit: int) -> List[Dict[str, str]]:
         response.raise_for_status()
     parser = _SearxParser()
     parser.feed(response.text)
-    return [r for r in parser.results if r["url"]][:limit]
+    usable = [r for r in parser.results if _is_citable_url(r["url"])]
+    dropped = len(parser.results) - len(usable)
+    if dropped:
+        log_warn(
+            f"[🌐] Dropped {dropped} result(s) without an absolute URL for {query!r} — "
+            "check the SearXNG engine configuration (each engine needs a reachable base_url)"
+        )
+    return usable[:limit]
+
+
+async def probe() -> Dict[str, Any]:
+    """Check the configured instance without running a model turn.
+
+    The dashboard calls this so "configured" is not mistaken for "reachable".
+    It performs a real search so a broken engine configuration (results with no
+    absolute URL) is visible too.
+    """
+    base = secrets_store.get_searxng_url().rstrip("/")
+    status: Dict[str, Any] = {
+        "configured": bool(base),
+        "ok": False,
+        "url": base,
+        "latency_ms": None,
+        "results": 0,
+        "dropped": 0,
+        "error": "",
+    }
+    if not base:
+        status["error"] = "No SearXNG URL saved (Settings → Web search)"
+        return status
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0), follow_redirects=True) as client:
+            response = await client.get(
+                f"{base}/search", params={"q": "key-router availability check"},
+                headers={"User-Agent": _USER_AGENT},
+            )
+            response.raise_for_status()
+        status["latency_ms"] = int((time.monotonic() - started) * 1000)
+        parser = _SearxParser()
+        parser.feed(response.text)
+        usable = [r for r in parser.results if _is_citable_url(r["url"])]
+        status["results"] = len(usable)
+        status["dropped"] = len(parser.results) - len(usable)
+        if not parser.results:
+            status["error"] = "The instance answered but returned no results — check its engine configuration"
+        elif not usable:
+            status["error"] = (
+                "Every result had a relative URL — an engine is missing its base_url "
+                "(often Google CSE) in the SearXNG settings"
+            )
+        else:
+            status["ok"] = True
+    except Exception as exc:
+        status["latency_ms"] = int((time.monotonic() - started) * 1000)
+        status["error"] = f"{exc.__class__.__name__}: {exc}"
+    return status
 
 
 async def search(query: str, limit: int = MAX_RESULTS) -> List[Dict[str, str]]:
@@ -250,7 +325,7 @@ def _search_calls(calls: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bo
 
 
 def _drop_search_blocks(events: List[SSEEvent]) -> List[SSEEvent]:
-    """Remove our web_search tool_use blocks from an outgoing stream."""
+    """Remove our search tool_use blocks from an outgoing stream."""
     ours = set()
     for event in events:
         if event.data.get("type") == "content_block_start":
@@ -284,10 +359,10 @@ async def _run_calls(calls: List[Dict[str, Any]]) -> Dict[str, str]:
             continue
         query = str((call.get("input") or {}).get("query") or "").strip()
         if not query:
-            results[call["id"]] = "web_search needs a non-empty `query`."
+            results[call["id"]] = f"{SEARCH_TOOL_NAME} needs a non-empty `query`."
             continue
         found = await search(query)
-        logger.info(f"[🌐] web_search {query!r} → {len(found)} result(s)")
+        logger.info(f"[🌐] {SEARCH_TOOL_NAME} {query!r} → {len(found)} result(s)")
         results[call["id"]] = format_results(query, found)
     return results
 
@@ -311,7 +386,7 @@ def _withdraw(anthropic_request: AnthropicRequest) -> None:
     ]
     note = (
         "The web search budget for this turn is exhausted. Answer now with the results "
-        "you already have; do not call web_search again."
+        f"you already have; do not call {SEARCH_TOOL_NAME} again."
     )
     if isinstance(anthropic_request.system, list):
         anthropic_request.system.append({"type": "text", "text": note})
@@ -322,7 +397,7 @@ def _withdraw(anthropic_request: AnthropicRequest) -> None:
 async def run_stream(
     provider, anthropic_request: AnthropicRequest, body: Dict[str, Any]
 ) -> List[SSEEvent]:
-    """Buffer a provider stream, running any web_search calls the model makes."""
+    """Buffer a provider stream, running any search calls the model makes."""
     events: List[SSEEvent] = []
     for used in range(MAX_SEARCHES_PER_REQUEST + 1):
         events = [event async for event in provider.stream(body)]

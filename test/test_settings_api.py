@@ -178,3 +178,37 @@ def test_runtime_settings_validation(client, tmp_path, monkeypatch):
     assert client.put("/api/settings/runtime", json={
         "stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 99999,
     }).status_code == 400
+
+
+def test_web_search_status_probes_the_instance(client, monkeypatch):
+    from proxy import websearch
+
+    async def fake_probe():
+        return {
+            "configured": True, "ok": True, "url": "http://127.0.0.1:8888",
+            "latency_ms": 12, "results": 5, "dropped": 0, "error": "",
+        }
+
+    monkeypatch.setattr(websearch, "probe", fake_probe)
+    response = client.get("/api/settings/web-search/status")
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["results"] == 5
+
+
+def test_web_search_status_reports_an_offline_instance(client, monkeypatch):
+    from proxy import websearch
+
+    async def fake_probe():
+        return {
+            "configured": True, "ok": False, "url": "http://127.0.0.1:8888",
+            "latency_ms": 8000, "results": 0, "dropped": 0,
+            "error": "ConnectError: connection refused",
+        }
+
+    monkeypatch.setattr(websearch, "probe", fake_probe)
+    data = client.get("/api/settings/web-search/status").json()
+
+    assert data["ok"] is False
+    assert "refused" in data["error"]

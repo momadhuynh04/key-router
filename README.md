@@ -4,11 +4,11 @@
   <h3><strong>Claude Code + Codex — 1 key, universal proxy</strong></h3>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.1.34-blueviolet.svg" alt="v0.1.34">
+    <img src="https://img.shields.io/badge/version-0.1.35-blueviolet.svg" alt="v0.1.35">
     <img src="https://img.shields.io/badge/Python-3.11+-blue.svg" alt="Python 3.11+">
     <img src="https://img.shields.io/badge/Framework-FastAPI-009688.svg" alt="FastAPI">
     <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Tailwind-61DAFB.svg" alt="React">
-    <img src="https://img.shields.io/badge/Testing-PyTest%20493%20tests-brightgreen.svg" alt="352 tests">
+    <img src="https://img.shields.io/badge/Testing-PyTest%20501%20tests-brightgreen.svg" alt="352 tests">
     <img src="https://img.shields.io/badge/Streaming-SSE-orange.svg" alt="SSE">
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6.svg" alt="Platform">
     <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License">
@@ -56,7 +56,7 @@
 | **Skills manager** | Launcher → Skills: Installed/Browse, Claude Code/Codex split, global/project scope, real enable/disable, SKILL.md preview, install from skills.sh or a repo via `npx skills`. |
 | **Custom providers** | Any OpenAI/Anthropic API via the **Providers** tab or `python -m cli add-provider`. One raw key per provider in `secrets.json`; the dashboard only sees masked previews. |
 | **Settings & keys** | **Settings** tab: built-in/custom API keys and built-in base URLs stored in `secrets.json` (gitignored, `0600`), applied on the next request — no restart. |
-| **Built-in web search** | A **self-hosted SearXNG** backend (no third-party search API, no key) gives any routed model a real `web_search` tool on both ingresses. The proxy runs the tool loop, so the client only sees the final answer; the SearXNG URL lives in **Settings → Web search**. |
+| **Built-in web search** | A **self-hosted SearXNG** backend (no third-party search API, no key) gives any routed model a real `web_search_xng` tool on both ingresses. The proxy runs the tool loop, so the client only sees the final answer; the SearXNG URL lives in **Settings → Web search**, which shows whether the instance is actually **online** and drops results whose URL is not absolute. |
 | **Test lab** | Headless **Claude Code / Codex** runs with optional image input and a `provider/model` override that bypasses routing. Scenarios: `quick-check` (image understanding, HTML/Markdown artifacts, OS/languages, ≤10 shell commands), `web-search` (must search and cite URLs) and `image-pruning` (reports the proxy image limits). |
 | **Personal tools** | **Tools** tab: install small tools from your own GitHub repos (or a local folder), start/stop each on a loopback port, and open its UI inside the dashboard. Tool credentials are configured in each tool's own Settings and stored in `secrets.json`; a Git workspace tool ships in `tools/git-tool`. |
 | **IDE auto-detect & launch** | VS Code, VSCodium, Cursor — sets `~/.claude/settings.json`, `~/.codex/config.toml`, `disableLoginPrompt`. |

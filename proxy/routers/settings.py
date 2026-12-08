@@ -8,6 +8,7 @@ from config import secrets as secrets_store
 from config import runtime_settings, image_limits
 from config.codex_config import codex_configured, remove_codex_env_var, uninstall_codex_config
 from config.custom_providers import get_api_key_for_provider, load_custom_providers
+from proxy import websearch
 from proxy.server_helpers import claude_code_configured, uninstall_claude_code
 
 router = APIRouter()
@@ -187,6 +188,12 @@ async def set_web_search(body: WebSearchValue):
 async def reset_web_search():
     secrets_store.delete_searxng_url()
     return _settings_dto()
+
+
+@router.get("/api/settings/web-search/status")
+async def web_search_status():
+    """Probe the configured SearXNG instance so the dashboard can show it is live."""
+    return await websearch.probe()
 
 
 @router.put("/api/settings/runtime")

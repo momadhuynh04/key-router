@@ -304,7 +304,7 @@ async def test_web_search_scenario_uses_search_prompt(env):
         run = await _wait(client, response.json()["run_id"])
 
     assert run["scenario"] == "web-search"
-    assert "web_search" in CAPTURED["prompt"]
+    assert "web_search_xng" in CAPTURED["prompt"]
     checks = _checks(run)
     assert "web_search" in checks and "sources" in checks
     assert "html" not in checks

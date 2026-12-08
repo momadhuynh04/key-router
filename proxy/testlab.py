@@ -196,7 +196,7 @@ Do not ask questions and do not install anything.
 Output directory (already created): {OUTPUT_DIR}/{run_id}
 
 Tasks:
-1. Call the `web_search` tool twice with two different keyword queries about current information
+1. Call the `{websearch.SEARCH_TOOL_NAME}` tool twice with two different keyword queries about current information
    (for example "latest stable Python release" and "top story on Hacker News").
 2. In your final reply, list the top 3 results for each query with title and URL, and say which
    query you used.

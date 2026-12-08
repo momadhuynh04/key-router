@@ -46,6 +46,16 @@ type SettingsData = {
   secrets_path: string
 }
 
+type WebSearchStatus = {
+  configured: boolean
+  ok: boolean
+  url: string
+  latency_ms: number | null
+  results: number
+  dropped: number
+  error: string
+}
+
 const inputCls = "w-full h-9 rounded-lg bg-surface-900 border border-border px-3 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
 const labelCls = "block text-[11px] font-medium tracking-widest uppercase text-text-muted mb-1.5"
 
@@ -89,12 +99,33 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [lastRpm, setLastRpm] = useState(40)
   const [rpmText, setRpmText] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [searchStatus, setSearchStatus] = useState<WebSearchStatus | null>(null)
+  const [searchProbing, setSearchProbing] = useState(false)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
 
   useEffect(() => {
     fetch('/api/settings').then(r => r.json()).then(setData).catch(() => setError('Could not load settings.'))
   }, [])
+
+  const probeSearch = async () => {
+    setSearchProbing(true)
+    try {
+      const response = await fetch('/api/settings/web-search/status')
+      setSearchStatus(await response.json())
+    } catch {
+      setSearchStatus({
+        configured: false, ok: false, url: '', latency_ms: null, results: 0, dropped: 0,
+        error: 'Could not reach the proxy to run the check.',
+      })
+    } finally {
+      setSearchProbing(false)
+    }
+  }
+
+  useEffect(() => {
+    if (data?.web_search.searxng_url) probeSearch()
+  }, [data?.web_search.searxng_url])
 
   const mutate = async (path: string, method: string, body: unknown, success: string) => {
     setBusy(`${method}:${path}`)
@@ -154,13 +185,17 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     const value = (webSearchDraft ?? data?.web_search.searxng_url ?? '').trim()
     if (!value) return
     const ok = await mutate('/api/settings/web-search', 'PUT', { value }, 'Web search configured. Applied on the next request.')
-    if (ok) setWebSearchDraft(null)
+    if (ok) {
+      setWebSearchDraft(null)
+      probeSearch()
+    }
   }
 
   const resetWebSearch = async () => {
     if (!confirm('Disable web search and remove the SearXNG URL?')) return
     await mutate('/api/settings/web-search', 'DELETE', undefined, 'Web search disabled.')
     setWebSearchDraft(null)
+    setSearchStatus(null)
   }
 
   const runtime = runtimeDraft ?? data?.runtime
@@ -660,19 +695,74 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           <div>
             <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Web search</h2>
             <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
-              The model's <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">web_search</code> tool
+              The model's <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">web_search_xng</code> tool
               is served by your own SearXNG instance — no third-party search API and no key.
             </p>
           </div>
-          <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
-            data.web_search.searxng_url
-              ? 'border-success/30 bg-success/10 text-success'
-              : 'border-border bg-surface-850 text-text-muted'
-          }`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${data.web_search.searxng_url ? 'bg-success' : 'bg-text-muted'}`} />
-            {data.web_search.searxng_url ? 'Configured' : 'Not configured'}
-          </span>
+          {(() => {
+            const status = searchStatus
+            const state = !data.web_search.searxng_url
+              ? { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Not configured' }
+              : searchProbing
+                ? { dot: 'bg-accent animate-pulse', cls: 'border-border bg-surface-850 text-text-muted', label: 'Checking…' }
+                : status?.ok
+                  ? { dot: 'bg-success', cls: 'border-success/30 bg-success/10 text-success', label: 'Online' }
+                  : status
+                    ? { dot: 'bg-danger', cls: 'border-danger/30 bg-danger/10 text-danger', label: 'Offline' }
+                    : { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Configured' }
+            return (
+              <div className="flex items-center gap-2">
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${state.cls}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${state.dot}`} />
+                  {state.label}
+                </span>
+                {data.web_search.searxng_url && (
+                  <button
+                    onClick={probeSearch}
+                    disabled={searchProbing}
+                    className="h-7 rounded-full border border-border bg-surface-850 px-3 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:opacity-40"
+                  >Test</button>
+                )}
+              </div>
+            )
+          })()}
         </div>
+
+        {searchStatus && !searchProbing && (
+          <div className={`mb-3 rounded-xl border px-4 py-2 text-xs leading-relaxed ${
+            searchStatus.ok
+              ? 'border-success/20 bg-success/5 text-text-secondary'
+              : 'border-danger/20 bg-danger/10 text-danger'
+          }`}>
+            {searchStatus.ok ? (
+              <>
+                SearXNG answered in {searchStatus.latency_ms} ms with {searchStatus.results} usable result(s)
+                {searchStatus.dropped > 0 && (
+                  <span className="text-text-muted"> · {searchStatus.dropped} dropped for a relative URL</span>
+                )}
+                .
+              </>
+            ) : (
+              <>
+                {searchStatus.error || 'The instance did not answer.'}
+                {searchStatus.dropped > 0 && (
+                  <span className="mt-1 block text-text-muted">
+                    {searchStatus.dropped} result(s) had a relative URL (http:///go/v1/…). That means an engine in the
+                    SearXNG settings is missing its <code className="font-mono">base_url</code>.
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {(runtimeDraft ?? data.runtime).stream_mode === 'stream' && data.web_search.searxng_url && (
+          <div className="mb-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-2 text-xs leading-relaxed text-warning">
+            Stream mode is on, so the proxy does not offer <code className="font-mono">web_search_xng</code> —
+            the in-process search loop needs the buffered stream. Switch Runtime → Stream mode to
+            <strong className="font-medium"> Buffered + retry</strong> to use web search.
+          </div>
+        )}
 
         <div className="grid gap-3 rounded-xl border border-border bg-surface-850 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] lg:items-end">
           <div className="min-w-0">
@@ -700,7 +790,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         ) : (
           <div className="mt-3 space-y-3 rounded-xl border border-dashed border-border bg-surface-850 px-4 py-3 text-sm leading-relaxed text-text-secondary">
             <p className="font-medium text-text-primary">
-              SearXNG is not running yet — <code className="font-mono text-xs">web_search</code> stays off until you add a URL.
+              SearXNG is not running yet — <code className="font-mono text-xs">web_search_xng</code> stays off until you add a URL.
             </p>
             {setupGuide}
             <p className="text-xs text-text-muted">

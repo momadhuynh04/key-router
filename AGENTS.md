@@ -153,7 +153,7 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `retry.py` | `AGENTIC_RETRY_ATTEMPTS = 3` and generic retry helpers (routers currently implement retry inline). |
 | `image_utils.py` | Internal image block conversions: data URL / `image_url` / `inlineData`. |
 | `image_context.py` | Per-request image budget: counts image blocks (incl. nested in `tool_result`) on the `AnthropicRequest` and prunes the oldest, keeping `keep_recent` and `cache_control`-marked images. Called by all three ingress routers before `translate_request`. |
-| `websearch.py` | `web_search` tool: query → your SearXNG instance (`secrets.json` → Settings → Web search), plus the in-process tool loop both ingresses use. |
+| `websearch.py` | `web_search_xng` tool: query → your SearXNG instance (`secrets.json` → Settings → Web search), plus the in-process tool loop both ingresses use, `probe()` for the dashboard status check and the absolute-URL filter. |
 
 ### `provider/` — upstream adapters
 
@@ -339,10 +339,13 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     (handled in `proxy/process_utils.py`).
 21. **Web search runs inside the proxy.** Both ingresses always get it. `websearch.enable()` removes a
     client-declared hosted search tool (and any `WebSearch` call the model emits — Claude Code's own
-    tool is permission-gated and would be denied) and adds a real `web_search` function tool;
+    tool is permission-gated and would be denied) and adds a real `web_search_xng` function tool
+    (`web_search`/`websearch` are still intercepted as aliases);
     `run_stream` / `run_generate` run the tool loop in-process (search → tool_result → re-call), so
     the client only ever sees the final answer. The backend is a SearXNG instance whose URL is set in
     Settings → Web search (`secrets.json::web_search.searxng_url`, read per search, so no restart).
+    `GET /api/settings/web-search/status` probes the instance for the dashboard; results whose URL
+    is not absolute (`http:///go/v1/…` from an engine without a `base_url`) are dropped.
     There is no scraper fallback: without the URL the tool is not offered and a call reports it is
     unconfigured. Three searches per turn; the tool is withdrawn after that.
 23. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`)
