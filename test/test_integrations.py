@@ -106,6 +106,7 @@ def test_uninstall_codex_config_noop_when_not_configured(tmp_path):
 
 
 def test_remove_codex_env_var_deletes_our_environment_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_config.platform, "system", lambda: "Linux")
     monkeypatch.setattr(codex_config.subprocess, "run", lambda *args, **kwargs: None)
     env_dir = tmp_path / ".config" / "environment.d"
     env_dir.mkdir(parents=True)
