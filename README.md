@@ -154,9 +154,11 @@ cd webui && npm install && npm run build && cd ..
 | Platform | Run | Stops with |
 | -------- | --- | ---------- |
 | Windows | `start.bat` | `Ctrl+C` |
-| Linux / macOS | `./start.sh` | `Ctrl+C` |
+| Linux / macOS | `./start.sh`, or double-click it in the file manager | `Ctrl+C` |
 
 What `./start.sh` / `start.bat` does: activates `venv`, runs `python -m cli.main` (uvicorn), waits for `:8082`, opens the browser.
+
+`start.sh` works from any working directory (it resolves its own location) and, when a file manager runs it without a terminal, re-launches itself inside one (Konsole, GNOME Terminal, xfce4-terminal, `x-terminal-emulator`, Alacritty, Kitty or xterm) so the log and `Ctrl+C` are usable. Gnome-terminal users with Nautilus need the file marked executable and **Run as a Program** enabled.
 
 **Manual** — same thing without the script:
 
@@ -627,7 +629,7 @@ cd webui && npm install && npm run build && cd ..
 
 | Chế độ | Windows | Linux / macOS | Ghi chú |
 | ------ | ------- | ------------- | ------- |
-| **Production** | `start.bat` | `./start.sh` | Bấm là chạy, bấm `Ctrl+C` để dừng. Script tự kích hoạt venv, chạy `python -m cli.main`, đợi `:8082` rồi mở browser. |
+| **Production** | `start.bat` | `./start.sh` hoặc double-click file | Bấm là chạy, bấm `Ctrl+C` để dừng. Script tự kích hoạt venv, chạy `python -m cli.main`, đợi `:8082` rồi mở browser. Double-click mở một terminal (Konsole/GNOME Terminal/xterm…) để thấy log; chạy được từ thư mục bất kỳ. |
 | **Manual** | `venv\Scripts\activate` rồi `python -m cli serve` hoặc `uvicorn proxy.server:app --host 127.0.0.1 --port 8082` | `source venv/bin/activate` rồi tương tự | Cùng hiệu quả như script — dùng khi debug. |
 | **Development** | `dev.bat` | `./dev.sh` | Chạy `uvicorn --reload` + `npm run dev` song song. |
 

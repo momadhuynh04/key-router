@@ -7,6 +7,21 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ## [Unreleased]
 
+### Fixed
+
+- **`start.sh` / `dev.sh` work when double-clicked** — a file manager runs the script with an
+  arbitrary working directory, so the relative `venv/bin/activate` check failed. Both scripts now
+  `cd` to their own directory (resolving symlinks) before doing anything, so they run from anywhere.
+- **Scripts survive a moved or renamed checkout** — `venv/bin/activate` hardcodes the absolute path
+  the environment was created at; after a rename, `source venv/bin/activate` silently left `python`
+  pointing at the system interpreter and `uvicorn` was missing. Both scripts now build `PATH` from
+  the current location and stop with an explicit "recreate the venv" message when `uvicorn` cannot
+  be imported.
+- **Double-click shows the log** — with no TTY the banner, errors and `Ctrl+C` handling were
+  invisible. Both scripts re-exec inside a terminal emulator (Konsole, GNOME Terminal,
+  xfce4-terminal, `x-terminal-emulator`, Alacritty, Kitty, xterm) and pause on failure so the error
+  stays readable.
+
 ## [0.1.34] — 2026-12-08
 
 ### Added

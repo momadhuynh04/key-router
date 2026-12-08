@@ -82,3 +82,10 @@ htmlcov/
 # Backup (optional local)
 # ========================
 backup/
+
+# ========================
+# FUSE leftovers
+# ========================
+# A file being replaced while a process still holds it open (e.g. a running
+# proxy reading a script) reappears as .fuse_hidden<id> on FUSE mounts.
+.fuse_hidden*
