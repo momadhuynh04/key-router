@@ -4,7 +4,7 @@
   <h3><strong>Claude Code + Codex — 1 key, universal proxy</strong></h3>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.1.35-blueviolet.svg" alt="v0.1.35">
+    <img src="https://img.shields.io/badge/version-0.1.34-blueviolet.svg" alt="v0.1.34">
     <img src="https://img.shields.io/badge/Python-3.11+-blue.svg" alt="Python 3.11+">
     <img src="https://img.shields.io/badge/Framework-FastAPI-009688.svg" alt="FastAPI">
     <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Tailwind-61DAFB.svg" alt="React">

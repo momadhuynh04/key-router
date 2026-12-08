@@ -10,7 +10,7 @@ import ToolsPanel from './ToolsPanel'
 import type { Agent } from './AgentModal'
 
 const FAMILY_KEYS = ['claude', 'codex']
-const APP_VERSION = '0.1.35'
+const APP_VERSION = '0.1.34'
 
 function GitHubIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
   return (

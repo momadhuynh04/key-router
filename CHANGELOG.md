@@ -7,23 +7,7 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ## [Unreleased]
 
-### Changed
-
-- **Web search tool renamed to `web_search_xng`** — the proxy's function tool now names its backend,
-  so it cannot be confused with a client's hosted `web_search` or with Claude Code's own
-  `WebSearch`. `web_search` and `websearch` stay intercepted as aliases, so older prompts and
-  clients keep working.
-
-### Fixed
-
-- **Relative result URLs are dropped** — a SearXNG instance with an engine missing its `base_url`
-  returns `http:///go/v1/<token>` redirect wrappers. They are no longer forwarded to the model as
-  citable sources; the number dropped is logged and surfaced in the dashboard.
-- **Web search status is a real check** — `GET /api/settings/web-search/status` probes the
-  instance (latency, usable results, dropped results, error) and Settings shows **Online** /
-  **Offline** instead of only "configured", with a **Test** button.
-- **Stream mode warning** — Settings now says why `web_search_xng` is not offered while
-  `stream_mode = "stream"` (the in-process search loop needs the buffered stream).
+## [0.1.34] — 2026-12-08
 
 ### Added
 
@@ -39,6 +23,9 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 - **Test lab `image-pruning` scenario** — the agent reads `/api/settings` and reports the limits;
   the run records `image_prune` (enabled, cap, images pruned during the run) and is judged against
   it.
+- **Web search status check** — `GET /api/settings/web-search/status` probes the configured SearXNG
+  instance (latency, usable results, dropped results, error), and Settings → Web search shows
+  **Online** / **Offline** with a **Test** button instead of only "configured".
 
 - **Personal tools (Tools tab)** — an optional hub for your own small apps. Tools are separate
   GitHub repos with a `tool.json` manifest (`start`, optional `setup`, `health`, `default_port`,
@@ -89,6 +76,10 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ### Changed
 
+- **Web search tool renamed to `web_search_xng`** — the proxy's function tool now names its backend,
+  so it cannot be confused with a client's hosted `web_search` or with Claude Code's own
+  `WebSearch`. `web_search` and `websearch` stay intercepted as aliases, so older prompts and
+  clients keep working.
 - **Shared process helpers** — `kill_tree` / `pid_alive` / `reap` moved to `proxy/process_utils.py`;
   `pid_alive` now treats zombies as dead so stopped bridge and tool processes do not linger.
 - **Tool restart keeps the session token** — `restart` no longer invalidates an embedded iframe, and
@@ -106,7 +97,8 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   **not installed** with an **Install** action (a corrupt install keeps **Reinstall**). The
   in-dashboard add-tool form was removed; tools are registered personally.
 - **Built-in web search** — key-router exposes its own `web_search` function tool on both
-  ingresses (`/v1/responses` and `/v1/messages`). Queries go to a **self-hosted SearXNG** instance
+  ingresses (`/v1/responses` and `/v1/messages`), renamed `web_search_xng` in this release.
+  Queries go to a **self-hosted SearXNG** instance
   configured in Settings → Web search (`secrets.json::web_search.searxng_url`); there is no
   third-party search API and no key, and no scraper fallback — without a URL the tool stays off and
   says so. The tool loop runs in-process, so the model searches and the client only sees the final
@@ -116,6 +108,14 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   `web-search` scenario asks the agent to search twice and write a sourced report, then checks the
   cited URLs (skipped when SearXNG is not configured). Pick it with the scenario chips next to the
   Claude Code/Codex lane selector.
+
+### Fixed
+
+- **Relative result URLs are dropped** — a SearXNG instance with an engine missing its `base_url`
+  returns `http:///go/v1/<token>` redirect wrappers. They are no longer forwarded to the model as
+  citable sources; the number dropped is logged and surfaced in the dashboard.
+- **Stream mode warning** — Settings now says why `web_search_xng` is not offered while
+  `stream_mode = "stream"` (the in-process search loop needs the buffered stream).
 
 ## [0.1.33] — 2026-11-04
 
