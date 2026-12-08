@@ -79,9 +79,11 @@ class ModelMapper:
         (r"\b(gpt|codex|o[134])\b", "codex"),
     ]
 
-    def resolve(self, requested_model: str) -> Tuple[str, str]:
+    def match(self, requested_model: str) -> Tuple[str, str]:
         """
-        Resolves the requested model string to a provider and target model.
+        Resolves the requested model string to the mapping key that matched and
+        its target ('provider/model'). The key is what per-route settings are
+        stored under.
         Strategy:
           1. Exact match against mapping keys.
           2. Keyword match: if requested model contains 'opus'/'sonnet'/'haiku',
@@ -92,29 +94,31 @@ class ModelMapper:
           4. Raise ValueError with a helpful message.
         """
         # 1. Exact match
-        target = self.mappings.get(requested_model)
+        if requested_model in self.mappings:
+            return requested_model, self.mappings[requested_model]
+
+        target = ""
+        matched_key = ""
 
         # 2. Keyword fallback — scan existing keys for matching keyword
-        if not target:
-            model_lower = requested_model.lower()
-            for keyword in self.KEYWORD_TIERS:
-                if keyword in model_lower:
-                    # Find first existing key that also contains this keyword
-                    for key, val in self.mappings.items():
-                        if keyword in key.lower():
-                            target = val
-                            print(f"[⚡] No exact match for '{requested_model}', "
-                                  f"keyword '{keyword}' matched key '{key}' → '{val}'")
-                            break
-                if target:
-                    break
+        model_lower = requested_model.lower()
+        for keyword in self.KEYWORD_TIERS:
+            if keyword in model_lower:
+                # Find first existing key that also contains this keyword
+                for key, val in self.mappings.items():
+                    if keyword in key.lower():
+                        target, matched_key = val, key
+                        print(f"[⚡] No exact match for '{requested_model}', "
+                              f"keyword '{keyword}' matched key '{key}' → '{val}'")
+                        break
+            if target:
+                break
 
         # 3. Family fallback — one key covers an entire model family
         if not target:
-            model_lower = requested_model.lower()
             for pattern, fallback_key in self.FAMILY_FALLBACKS:
                 if re.search(pattern, model_lower) and fallback_key in self.mappings:
-                    target = self.mappings[fallback_key]
+                    target, matched_key = self.mappings[fallback_key], fallback_key
                     print(f"[⚡] No exact match for '{requested_model}', "
                           f"family fallback → key '{fallback_key}' → '{target}'")
                     break
@@ -124,7 +128,11 @@ class ModelMapper:
                 f"No mapping found for model '{requested_model}'. "
                 f"Please add it via WebUI (http://127.0.0.1:8082) or config.json."
             )
+        return matched_key, target
 
+    def resolve(self, requested_model: str) -> Tuple[str, str]:
+        """Resolves to (provider, target_model); see `match` for the strategy."""
+        _, target = self.match(requested_model)
         parts = target.split("/", 1)
         if len(parts) != 2:
             raise ValueError(

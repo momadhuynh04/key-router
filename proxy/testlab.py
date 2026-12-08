@@ -23,10 +23,12 @@ from bridge import config as bridge_config
 from bridge import registry as bridge_registry
 from bridge import runner as bridge_runner
 from bridge import sse as bridge_sse
-from proxy import websearch
+from proxy import websearch, image_context
+from config import image_limits
 
 SCENARIO_ID = "quick-check"
 SCENARIO_WEB_SEARCH = "web-search"
+SCENARIO_IMAGE_PRUNING = "image-pruning"
 OUTPUT_DIR = ".key-router-testlab"
 HTML_NAME = "key-router-test.html"
 MD_NAME = "key-router-review.md"
@@ -38,8 +40,12 @@ MAX_TIMEOUT_SEC = 1800
 MAX_KEEP_RUNS = 20
 
 CLI_IDS = ("claude", "codex")
-SCENARIO_IDS = (SCENARIO_ID, SCENARIO_WEB_SEARCH)
+SCENARIO_IDS = (SCENARIO_ID, SCENARIO_WEB_SEARCH, SCENARIO_IMAGE_PRUNING)
 URL_RE = re.compile(r"https?://[^\s)\]\"'<>]+")
+LIMITS_RE = re.compile(
+    r"IMAGE_LIMITS\s+enabled=(?P<enabled>\w+)\s+max=(?P<max>\d+)\s+keep_recent=(?P<keep_recent>\d+)",
+    re.IGNORECASE,
+)
 
 
 def scenario_catalog() -> List[Dict[str, Any]]:
@@ -62,6 +68,16 @@ def scenario_catalog() -> List[Dict[str, Any]]:
             "checks": [
                 "Web search results",
                 "Sources in report",
+                f"≤ {SHELL_LIMIT} shell commands",
+            ],
+        },
+        {
+            "id": SCENARIO_IMAGE_PRUNING,
+            "label": "Image pruning check",
+            "checks": [
+                "History stays under the image cap",
+                "Pruning is enabled",
+                "Pruned count reported",
                 f"≤ {SHELL_LIMIT} shell commands",
             ],
         },
@@ -118,6 +134,7 @@ class TestRun:
     extra_files: List[Dict[str, Any]] = field(default_factory=list)
     languages: List[str] = field(default_factory=list)
     denials: List[Dict[str, Any]] = field(default_factory=list)
+    image_prune: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -148,6 +165,8 @@ def detect_languages() -> List[str]:
 def build_prompt(run_id: str, has_image: bool, scenario: str = SCENARIO_ID) -> str:
     if scenario == SCENARIO_WEB_SEARCH:
         return build_web_search_prompt(run_id)
+    if scenario == SCENARIO_IMAGE_PRUNING:
+        return build_image_pruning_prompt(run_id)
     image_note = (
         "An image is attached to this message."
         if has_image
@@ -186,6 +205,28 @@ Tasks:
 
 Only report results the tool actually returned. If web search is unavailable, say so explicitly
 and do not invent titles or URLs. Be concise and finish quickly.
+"""
+
+
+def build_image_pruning_prompt(run_id: str) -> str:
+    return f"""You are running an image-context self-check. Use at most {SHELL_LIMIT} shell commands.
+Do not ask questions and do not install anything.
+
+Output directory (already created): {OUTPUT_DIR}/{run_id}
+
+The proxy prunes old images from conversation history so a long session cannot
+exceed the upstream per-request image cap. Each of your turns carries one image,
+so the history accumulates them.
+
+Tasks:
+1. Read the current image limits from `GET http://127.0.0.1:8082/api/settings`
+   (the `image_limits` object) with curl, and note `enable`, `max_images` and `keep_recent`.
+2. Report the values in your final reply in the form:
+   IMAGE_LIMITS enabled=<true|false> max=<n> keep_recent=<n>
+3. Write `{MD_NAME}` inside the output directory with the same line plus one
+   sentence about whether pruning is enabled.
+
+Do not change any settings. Be concise and finish quickly.
 """
 
 
@@ -359,6 +400,8 @@ def _feed_codex(run: TestRun, event: Dict[str, Any], state: _CodexState) -> None
 def _build_checks(run: TestRun) -> List[Dict[str, Any]]:
     if run.scenario == SCENARIO_WEB_SEARCH:
         return _web_search_checks(run)
+    if run.scenario == SCENARIO_IMAGE_PRUNING:
+        return _image_pruning_checks(run)
 
     checks: List[Dict[str, Any]] = []
     run_dir = Path(run.run_dir)
@@ -468,6 +511,73 @@ def _web_search_checks(run: TestRun) -> List[Dict[str, Any]]:
     return checks
 
 
+def _prune_snapshot() -> Dict[str, Any]:
+    limits = image_limits.get_limits()
+    stats = image_context.stats()
+    return {
+        "enabled": bool(limits["enable"]),
+        "limit": int(limits["max_images"]),
+        "keep_recent": int(limits["keep_recent"]),
+        "requests": int(stats["requests"]),
+        "total_pruned": int(stats["total_pruned"]),
+    }
+
+
+def _prune_delta(start: Dict[str, Any]) -> Dict[str, Any]:
+    end = _prune_snapshot()
+    return {
+        **end,
+        "requests": max(0, end["requests"] - start["requests"]),
+        "total_pruned": max(0, end["total_pruned"] - start["total_pruned"]),
+    }
+
+
+def _image_pruning_checks(run: TestRun) -> List[Dict[str, Any]]:
+    """The proxy prunes, so the run is judged on what it observed: the limits
+    endpoint answered and pruning was enabled while the session ran."""
+    checks: List[Dict[str, Any]] = []
+    report = _read_text(Path(run.run_dir) / MD_NAME)
+    answer = f"{run.final_text}\n{report}"
+    match = LIMITS_RE.search(answer)
+    snapshot = run.image_prune or {}
+
+    if not snapshot.get("enabled", True):
+        checks.append(_check("enabled", "Pruning is enabled", "skip", "Image pruning is turned off in Settings"))
+    elif match:
+        enabled = match.group("enabled").lower() == "true"
+        checks.append(_check(
+            "enabled", "Pruning is enabled", "pass" if enabled else "fail",
+            f"IMAGE_LIMITS enabled={match.group('enabled')} max={match.group('max')} keep_recent={match.group('keep_recent')}",
+        ))
+    else:
+        checks.append(_check("enabled", "Pruning is enabled", "fail", "The agent did not report IMAGE_LIMITS"))
+
+    if match and snapshot:
+        expected = int(snapshot.get("limit") or 0)
+        observed = int(match.group("max"))
+        status = "pass" if not expected or observed == expected else "warn"
+        checks.append(_check(
+            "history", "History stays under the image cap", status,
+            f"reported max={observed}, proxy max={expected or 'unset'}",
+        ))
+    else:
+        checks.append(_check("history", "History stays under the image cap", "skip", "No limits reported"))
+
+    pruned = int(snapshot.get("total_pruned") or 0)
+    if not snapshot:
+        checks.append(_check("pruned", "Pruned count reported", "skip", "No prune ran during the check"))
+    elif pruned > 0:
+        checks.append(_check("pruned", "Pruned count reported", "pass", f"{pruned} image(s) pruned during the run"))
+    else:
+        checks.append(_check(
+            "pruned", "Pruned count reported", "warn",
+            "No image was pruned — the history stayed under the cap",
+        ))
+
+    checks.extend(_budget_and_permission_checks(run))
+    return checks
+
+
 def _collect_artifacts(run: TestRun) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     run_dir = Path(run.run_dir)
     artifacts: List[Dict[str, Any]] = []
@@ -501,6 +611,7 @@ async def _execute(
     run_cfg = cfg.model_copy(update={"turn_timeout_sec": run.timeout_sec})
     claude_state = bridge_sse.TurnState() if run.cli == "claude" else None
     codex_state = _CodexState() if run.cli == "codex" else None
+    prune_start = _prune_snapshot() if run.scenario == SCENARIO_IMAGE_PRUNING else {}
     try:
         async for event in bridge_runner.run_cli(
             run_cfg, argv, cwd, stdin_payload, run.id, "testlab", bridge_runner.TURNS
@@ -534,6 +645,8 @@ async def _execute(
         if claude_state is not None:
             _refresh_claude(run, claude_state)
         run.finished = time.time()
+        if prune_start:
+            run.image_prune = _prune_delta(prune_start)
         try:
             run.checks = _build_checks(run)
             run.artifacts, run.extra_files = _collect_artifacts(run)
@@ -630,6 +743,7 @@ def start_run(
         timeout_sec=timeout,
         has_image=has_image,
         languages=detect_languages(),
+        image_prune=_prune_snapshot() if scenario == SCENARIO_IMAGE_PRUNING else {},
     )
     RUNS[run.id] = run
     _evict_runs()

@@ -23,11 +23,22 @@ type RuntimeSettings = {
   rate_limit_max_wait_sec: number
 }
 
+type RouteLimit = { enable?: boolean; max_images?: number; keep_recent?: number; placeholder?: boolean }
+
+type ImageLimits = {
+  enable: boolean
+  max_images: number
+  keep_recent: number
+  placeholder: boolean
+  routes: Record<string, RouteLimit>
+}
+
 type SettingsData = {
   keys: KeyRow[]
   base_urls: BaseUrlRow[]
   web_search: { searxng_url: string }
   runtime: RuntimeSettings
+  image_limits: ImageLimits
   integrations: {
     claude_code: { configured: boolean }
     codex: { configured: boolean }
@@ -74,6 +85,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [baseDrafts, setBaseDrafts] = useState<Record<string, string>>({})
   const [webSearchDraft, setWebSearchDraft] = useState<string | null>(null)
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeSettings | null>(null)
+  const [imageDraft, setImageDraft] = useState<ImageLimits | null>(null)
   const [lastRpm, setLastRpm] = useState(40)
   const [rpmText, setRpmText] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -166,6 +178,26 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
       setRuntimeDraft(null)
       setRpmText(null)
     }
+  }
+
+  const imageLimits = imageDraft ?? data?.image_limits
+
+  const patchImageLimits = (patch: Partial<ImageLimits>) => {
+    if (!data) return
+    setImageDraft({ ...(imageDraft ?? data.image_limits), ...patch })
+  }
+
+  const patchRouteLimit = (route: string, patch: RouteLimit) => {
+    if (!imageLimits) return
+    const current = imageLimits.routes?.[route] ?? {}
+    patchImageLimits({ routes: { ...imageLimits.routes, [route]: { ...current, ...patch } } })
+  }
+
+  const saveImageLimits = async () => {
+    if (!data) return
+    const value = imageDraft ?? data.image_limits
+    const ok = await mutate('/api/settings/image-limits', 'PUT', value, 'Image limits saved. Applied on the next request.')
+    if (ok) setImageDraft(null)
   }
 
   const removeIntegration = async (target: 'claude-code' | 'codex', label: string) => {
@@ -450,6 +482,128 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
             <button
               onClick={saveRuntime}
               disabled={busy !== null || !runtimeDraft}
+              className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Image context</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Long agent sessions keep every screenshot from earlier turns, and providers reject a
+            request once it carries too many images. Old images are replaced with a text
+            placeholder before the request leaves the proxy. Saved values apply on the next request.
+          </p>
+        </div>
+
+        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+          <label className="flex cursor-pointer items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              checked={Boolean(imageLimits?.enable)}
+              onChange={e => patchImageLimits({ enable: e.target.checked })}
+              className="h-4 w-4 accent-brand"
+            />
+            Prune historical images
+          </label>
+
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div>
+              <label className={labelCls}>Maximum images per request</label>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={imageLimits?.max_images ?? 0}
+                onChange={e => patchImageLimits({ max_images: Number(e.target.value) || 1 })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Always keep newest</label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={imageLimits?.keep_recent ?? 0}
+                onChange={e => patchImageLimits({ keep_recent: Number(e.target.value) || 1 })}
+                className={inputCls}
+              />
+            </div>
+          </div>
+
+          <label className="flex cursor-pointer items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              checked={Boolean(imageLimits?.placeholder)}
+              onChange={e => patchImageLimits({ placeholder: e.target.checked })}
+              className="h-4 w-4 accent-brand"
+            />
+            Leave a text placeholder where an image was removed
+          </label>
+
+          <div>
+            <label className={labelCls}>Per-route overrides</label>
+            {(['claude', 'codex'] as const).map(route => {
+              const override = imageLimits?.routes?.[route] ?? {}
+              const hasMax = override.max_images !== undefined
+              const hasKeep = override.keep_recent !== undefined
+              return (
+                <div key={route} className="mt-2 flex flex-wrap items-end gap-3">
+                  <span className="w-16 text-xs font-medium text-text-secondary">{route}</span>
+                  <div className="w-28">
+                    <label className={labelCls}>Max images</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      placeholder="inherit"
+                      value={hasMax ? override.max_images : ''}
+                      onChange={e => {
+                        const text = e.target.value.trim()
+                        patchRouteLimit(route, { max_images: text === '' ? undefined : Number(text) })
+                      }}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="w-28">
+                    <label className={labelCls}>Keep newest</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      placeholder="inherit"
+                      value={hasKeep ? override.keep_recent : ''}
+                      onChange={e => {
+                        const text = e.target.value.trim()
+                        patchRouteLimit(route, { keep_recent: text === '' ? undefined : Number(text) })
+                      }}
+                      className={inputCls}
+                    />
+                  </div>
+                  {override.enable === false && (
+                    <span className="rounded-full border border-border bg-surface-900 px-2 py-1 text-[11px] text-text-muted">pruning off</span>
+                  )}
+                </div>
+              )
+            })}
+            <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+              A route is the Model routing key (<code className="font-mono">claude</code>, <code className="font-mono">codex</code>, an exact model alias or a custom provider id). Leave a field empty to inherit the value above.
+            </p>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-text-muted">
+            The newest images are never dropped, even above the cap — losing the screenshot the model is reasoning about is worse than a rejected request. Images the client marks as cached (<code className="font-mono">cache_control</code>) are pruned last.
+          </p>
+
+          <div className="flex justify-end">
+            <button
+              onClick={saveImageLimits}
+              disabled={busy !== null || !imageDraft}
               className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40"
             >
               Save

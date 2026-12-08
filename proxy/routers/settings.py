@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from config import secrets as secrets_store
-from config import runtime_settings
+from config import runtime_settings, image_limits
 from config.codex_config import codex_configured, remove_codex_env_var, uninstall_codex_config
 from config.custom_providers import get_api_key_for_provider, load_custom_providers
 from proxy.server_helpers import claude_code_configured, uninstall_claude_code
@@ -42,6 +42,14 @@ class RuntimeValue(BaseModel):
     stream_mode: str
     rate_limit_rpm: int
     rate_limit_max_wait_sec: int
+
+
+class ImageLimitValue(BaseModel):
+    enable: bool
+    max_images: int
+    keep_recent: int
+    placeholder: bool
+    routes: Dict[str, Dict[str, Any]] = {}
 
 
 def _settings_dto() -> Dict[str, Any]:
@@ -85,6 +93,7 @@ def _settings_dto() -> Dict[str, Any]:
         "base_urls": base_urls,
         "web_search": {"searxng_url": secrets_store.get_searxng_url()},
         "runtime": runtime_settings.get_runtime(),
+        "image_limits": image_limits.get_limits(),
         "integrations": {
             "claude_code": {"configured": claude_code_configured()},
             "codex": {"configured": codex_configured()},
@@ -187,6 +196,21 @@ async def set_runtime(body: RuntimeValue):
             "stream_mode": body.stream_mode,
             "rate_limit_rpm": body.rate_limit_rpm,
             "rate_limit_max_wait_sec": body.rate_limit_max_wait_sec,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _settings_dto()
+
+
+@router.put("/api/settings/image-limits")
+async def set_image_limits(body: ImageLimitValue):
+    try:
+        image_limits.set_limits({
+            "enable": body.enable,
+            "max_images": body.max_images,
+            "keep_recent": body.keep_recent,
+            "placeholder": body.placeholder,
+            "routes": body.routes,
         })
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

@@ -365,3 +365,86 @@ def test_web_search_checks_skip_when_unconfigured(tmp_path, monkeypatch):
     checks = {check["id"]: check for check in testlab._web_search_checks(run)}
 
     assert checks["web_search"]["status"] == "skip"
+
+
+def _image_pruning_run(tmp_path, answer, report, snapshot=None):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / testlab.MD_NAME).write_text(report, encoding="utf-8")
+    run = testlab.TestRun(
+        id="run-1", cli="claude", model="", workdir=str(tmp_path),
+        run_dir=str(run_dir), scenario="image-pruning",
+    )
+    run.final_text = answer
+    run.image_prune = snapshot if snapshot is not None else {
+        "enabled": True, "limit": 100, "keep_recent": 1, "requests": 2, "total_pruned": 3,
+    }
+    return run
+
+
+def test_image_pruning_checks_pass_when_agent_matches_proxy(tmp_path):
+    run = _image_pruning_run(
+        tmp_path,
+        "IMAGE_LIMITS enabled=true max=100 keep_recent=1",
+        "# Report\n\nIMAGE_LIMITS enabled=true max=100 keep_recent=1\n",
+    )
+
+    checks = {check["id"]: check for check in testlab._image_pruning_checks(run)}
+
+    assert checks["enabled"]["status"] == "pass"
+    assert checks["history"]["status"] == "pass"
+    assert checks["pruned"]["status"] == "pass"
+    assert "3 image(s) pruned" in checks["pruned"]["detail"]
+
+
+def test_image_pruning_checks_fail_without_limits_report(tmp_path):
+    run = _image_pruning_run(tmp_path, "I did not check.", "# Report\n\nNothing.\n")
+
+    checks = {check["id"]: check for check in testlab._image_pruning_checks(run)}
+
+    assert checks["enabled"]["status"] == "fail"
+    assert checks["history"]["status"] == "skip"
+
+
+def test_image_pruning_checks_skip_when_pruning_is_off(tmp_path):
+    run = _image_pruning_run(
+        tmp_path,
+        "IMAGE_LIMITS enabled=false max=100 keep_recent=1",
+        "# Report\n\nIMAGE_LIMITS enabled=false max=100 keep_recent=1\n",
+        snapshot={"enabled": False, "limit": 100, "keep_recent": 1, "requests": 0, "total_pruned": 0},
+    )
+
+    checks = {check["id"]: check for check in testlab._image_pruning_checks(run)}
+
+    assert checks["enabled"]["status"] == "skip"
+
+
+def test_image_pruning_checks_warn_when_cap_differs(tmp_path):
+    run = _image_pruning_run(
+        tmp_path,
+        "IMAGE_LIMITS enabled=true max=8 keep_recent=1",
+        "# Report\n\nIMAGE_LIMITS enabled=true max=8 keep_recent=1\n",
+    )
+
+    checks = {check["id"]: check for check in testlab._image_pruning_checks(run)}
+
+    assert checks["history"]["status"] == "warn"
+
+
+@pytest.mark.asyncio
+async def test_image_pruning_scenario_uses_limits_prompt(env):
+    app = create_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/testlab/runs",
+            json={"cli": "claude", "workdir": str(env), "scenario": "image-pruning"},
+        )
+        assert response.status_code == 202
+        run = await _wait(client, response.json()["run_id"])
+
+    assert run["scenario"] == "image-pruning"
+    assert "image_limits" in CAPTURED["prompt"]
+    assert "image_prune" in run
+    checks = _checks(run)
+    assert "enabled" in checks and "history" in checks and "pruned" in checks
+    assert "html" not in checks

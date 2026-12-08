@@ -10,7 +10,7 @@
       "name": "VS Code",
       "config_dir": "Code",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T07:20:04.716995"
+      "last_detected": "2026-12-08T08:21:19.919738"
     },
     "vscodium": {
       "binary": "/usr/bin/codium",
@@ -18,7 +18,7 @@
       "name": "VSCodium",
       "config_dir": "VSCodium",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T07:20:05.063399"
+      "last_detected": "2026-12-08T08:21:20.187999"
     },
     "cursor": {
       "binary": "/usr/bin/cursor",
@@ -26,7 +26,7 @@
       "name": "Cursor",
       "config_dir": "Cursor",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-08T07:20:05.395764"
+      "last_detected": "2026-12-08T08:21:20.531805"
     }
   },
   "codex_cli_detected": {
@@ -100,5 +100,12 @@
     "stream_mode": "stream",
     "rate_limit_rpm": 36,
     "rate_limit_max_wait_sec": 120
+  },
+  "image_limits": {
+    "enable": true,
+    "max_images": 100,
+    "keep_recent": 1,
+    "placeholder": true,
+    "routes": {}
   }
 }

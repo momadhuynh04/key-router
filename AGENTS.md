@@ -152,6 +152,7 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `errors.py` | Anthropic/OpenAI/Responses error shapes. |
 | `retry.py` | `AGENTIC_RETRY_ATTEMPTS = 3` and generic retry helpers (routers currently implement retry inline). |
 | `image_utils.py` | Internal image block conversions: data URL / `image_url` / `inlineData`. |
+| `image_context.py` | Per-request image budget: counts image blocks (incl. nested in `tool_result`) on the `AnthropicRequest` and prunes the oldest, keeping `keep_recent` and `cache_control`-marked images. Called by all three ingress routers before `translate_request`. |
 | `websearch.py` | `web_search` tool: query → your SearXNG instance (`secrets.json` → Settings → Web search), plus the in-process tool loop both ingresses use. |
 
 ### `provider/` — upstream adapters
@@ -171,6 +172,7 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | File | Responsibility |
 | ---- | -------------- |
 | `settings.py` | Pydantic settings from `.env` (`host`, `port` only). |
+| `image_limits.py` | `config.json::image_limits`: enable, `max_images`, `keep_recent`, `placeholder`, per-route overrides. Read per request. |
 | `secrets.py` | `secrets.json` store: built-in/custom API keys, built-in base URL overrides (defaults hardcoded) and `tool_keys` for personal tools; masked previews, atomic `0600` writes. Sole key source; read per provider instantiation for hot reload. |
 | `tools.py` | Personal-tool registry: `.key-router/tools.json` (tracked catalog/source) + `.key-router/runtime.json` (gitignored pid/token/port), install/manifest validation (`tool.json`), tool/log paths. Installed code lives in the repo's `tools/<id>/` root (gitignored). |
 | `model_map.py` | `ModelMapper` singleton. Exact match → tier keyword → family fallback (`claude`, `codex`) → error. Consolidates legacy `opus`/`sonnet`/`haiku` into `claude` and rewrites `config.json` on load. |
@@ -299,16 +301,27 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     paths, signals, and shell assumptions. Use `pathlib`, `os.replace`, guarded `killpg`.
 17. **Do not edit `venv/`, `webui/node_modules/`, `projects/`, `backup/`, `bridge.log`,
     `bridge/state.json`, `.env`, `agents.json`, or `__pycache__/`.**
-18. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
+18. **The proxy prunes historical images.** `proxy/image_context.py::prune()` runs on the
+    `AnthropicRequest` in all three ingress routers, after conversion and before
+    `translate_request` — the only provider-agnostic seam. It replaces the oldest image blocks
+    with a text placeholder (or drops them), never removes messages, never touches
+    `tool_use`/`tool_result` pairing, always keeps the newest `keep_recent` images, and prunes
+    `cache_control`-marked images last. Limits live in `config.json::image_limits`
+    (`enable`, `max_images`, `keep_recent`, `placeholder`, per-route `routes`) and are read per
+    request. A one-off prune on a retried turn is fine (the object is mutated once), but never
+    call it twice on the same request.
+20. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
     not need the bridge process. Scenarios are `quick-check` (image, HTML, OS/languages, Markdown
-    review) and `web-search` (the agent must call `web_search`; the run is judged on the URLs it
-    cites, and the check is skipped when SearXNG is not configured). Workdirs are fenced by
+    review), `web-search` (the agent must call `web_search`; the run is judged on the URLs it
+    cites, and the check is skipped when SearXNG is not configured) and `image-pruning` (the agent
+    reports the image limits from `/api/settings`; the run records `image_prune` for the delta and
+    is judged against it). Workdirs are fenced by
     `agents.json::allowed_roots`; artifacts go to
     `<workdir>/.key-router-testlab/<run-id>/`; only one run is active at a time. A model written as
     `<builtin|custom-provider>/<model>` resolves **directly**, bypassing `config.json` routes, on every
     ingress. Codex gets `--skip-git-repo-check` and `-i <path>` for images; Claude gets image blocks
     through stdin (`--input-format stream-json`).
-19. **Reasoning must survive Responses round-trips.** Anthropic `thinking` blocks become
+21. **Reasoning must survive Responses round-trips.** Anthropic `thinking` blocks become
     Responses `reasoning` items (never assistant text); Codex echoes them back and
     `responses_to_anthropic` re-attaches them to the `tool_use` message. DeepSeek `/anthropic`
     rejects tool turns whose thinking was dropped (`content[].thinking ... must be passed back`).
@@ -332,7 +345,7 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     Settings → Web search (`secrets.json::web_search.searxng_url`, read per search, so no restart).
     There is no scraper fallback: without the URL the tool is not offered and a call reports it is
     unconfigured. Three searches per turn; the tool is withdrawn after that.
-22. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`)
+23. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`)
     and the request rate limit (`rate_limit_rpm`, `rate_limit_max_wait_sec`) are read per
     request, so the Settings tab applies without a restart. `"stream"` forwards the upstream
     stream with no agentic retry and no in-process web search (compaction always streams

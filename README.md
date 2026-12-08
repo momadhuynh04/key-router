@@ -4,11 +4,11 @@
   <h3><strong>Claude Code + Codex — 1 key, universal proxy</strong></h3>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.1.33-blueviolet.svg" alt="v0.1.33">
+    <img src="https://img.shields.io/badge/version-0.1.34-blueviolet.svg" alt="v0.1.34">
     <img src="https://img.shields.io/badge/Python-3.11+-blue.svg" alt="Python 3.11+">
     <img src="https://img.shields.io/badge/Framework-FastAPI-009688.svg" alt="FastAPI">
     <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Tailwind-61DAFB.svg" alt="React">
-    <img src="https://img.shields.io/badge/Testing-PyTest%20352%20tests-brightgreen.svg" alt="352 tests">
+    <img src="https://img.shields.io/badge/Testing-PyTest%20493%20tests-brightgreen.svg" alt="352 tests">
     <img src="https://img.shields.io/badge/Streaming-SSE-orange.svg" alt="SSE">
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6.svg" alt="Platform">
     <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License">
@@ -52,11 +52,12 @@
 | **Thinking mode fixes** | DeepSeek V4 `reasoning_content` echo ([litellm#26395](https://github.com/BerriAI/litellm/issues/26395), [api-docs.deepseek.com/guides/thinking_mode](https://api-docs.deepseek.com/guides/thinking_mode/)) + Gemini `thoughtSignature` ([opencode#347](https://github.com/Gitlawb/openclaude/issues/347)). Multi-turn tool calls no longer 400. |
 | **Full SSE streaming** | Token-by-token with Anthropic ↔ OpenAI translation and Responses typed events + agentic retry. |
 | **Vision passthrough** | Pasted images from Codex (`input_image` → `image_url` data URLs) and Claude Code (`image` blocks) survive translation: base64/URL blocks for OpenAI-compatible providers, `inlineData` for Gemini. |
+| **Image context limit** | Long agent sessions keep every earlier screenshot; the proxy prunes the oldest images from the history once a request would exceed the provider cap, keeping the newest ones and any image the client marks `cache_control`. Configurable in **Settings → Image context**, globally and per route. |
 | **Skills manager** | Launcher → Skills: Installed/Browse, Claude Code/Codex split, global/project scope, real enable/disable, SKILL.md preview, install from skills.sh or a repo via `npx skills`. |
 | **Custom providers** | Any OpenAI/Anthropic API via the **Providers** tab or `python -m cli add-provider`. One raw key per provider in `secrets.json`; the dashboard only sees masked previews. |
 | **Settings & keys** | **Settings** tab: built-in/custom API keys and built-in base URLs stored in `secrets.json` (gitignored, `0600`), applied on the next request — no restart. |
 | **Built-in web search** | A **self-hosted SearXNG** backend (no third-party search API, no key) gives any routed model a real `web_search` tool on both ingresses. The proxy runs the tool loop, so the client only sees the final answer; the SearXNG URL lives in **Settings → Web search**. |
-| **Test lab** | Headless **Claude Code / Codex** runs with optional image input and a `provider/model` override that bypasses routing. Scenarios: `quick-check` (image understanding, HTML/Markdown artifacts, OS/languages, ≤10 shell commands) and `web-search` (must search and cite URLs). |
+| **Test lab** | Headless **Claude Code / Codex** runs with optional image input and a `provider/model` override that bypasses routing. Scenarios: `quick-check` (image understanding, HTML/Markdown artifacts, OS/languages, ≤10 shell commands), `web-search` (must search and cite URLs) and `image-pruning` (reports the proxy image limits). |
 | **Personal tools** | **Tools** tab: install small tools from your own GitHub repos (or a local folder), start/stop each on a loopback port, and open its UI inside the dashboard. Tool credentials are configured in each tool's own Settings and stored in `secrets.json`; a Git workspace tool ships in `tools/git-tool`. |
 | **IDE auto-detect & launch** | VS Code, VSCodium, Cursor — sets `~/.claude/settings.json`, `~/.codex/config.toml`, `disableLoginPrompt`. |
 | **WebUI** | React + Tailwind dashboard: routing, providers, test lab, launcher, agents and settings. |
@@ -250,6 +251,9 @@ request for the same reason.
 - `web-search` asks the agent to run two searches and write a sourced report; the run is judged on
   the URLs it cites (skipped when SearXNG is not configured). The proxy performs the search, so the
   client only sees the answer.
+- `image-pruning` asks the agent to read the proxy image limits and report them; the run is judged on
+  whether pruning was enabled while it ran, what the agent observed, and how many images the proxy
+  pruned (`image_prune` in the run payload).
 
 The model field accepts `provider/model` (e.g. `openrouter/anthropic/claude-sonnet-4.5`,
 `deepseekplatform/deepseek-flash`), which **bypasses Model routing** and calls that provider directly;

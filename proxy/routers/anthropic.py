@@ -9,7 +9,7 @@ from models.anthropic import AnthropicRequest
 from models.events import SSEEvent
 from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.router import provider_router
-from proxy import websearch
+from proxy import websearch, image_context
 from proxy.errors import anthropic_error
 from proxy.retry import AGENTIC_RETRY_ATTEMPTS
 from proxy.responses_ingress import has_native_tool_call, stream_text, looks_like_action_narration, AGENTIC_NUDGE, _is_garbled
@@ -231,6 +231,7 @@ async def handle_messages(request: AnthropicRequest):
     logger.info(f"[🚀] Received request from Claude Code for model: {request.model} (tools={len(request.tools or [])} max_tokens={request.max_tokens} stream={request.stream})")
     _fold_system_messages(request)
     _strip_thinking_display(request)
+    image_context.prune(request)
     compaction = _is_compaction_request(request)
     stream_mode = get_runtime()["stream_mode"]
     passthrough = compaction or stream_mode == "stream"

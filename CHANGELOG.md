@@ -9,6 +9,19 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ### Added
 
+- **Image context limit** — long agent sessions accumulated every earlier screenshot until the
+  upstream rejected the request with HTTP 400 ("this request carries N images"). The proxy now
+  counts image blocks in the outgoing `AnthropicRequest` (top-level and nested in `tool_result`
+  content) after ingress conversion and before `translate_request`, so it works for every provider
+  and every ingress (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`). Once the request
+  would exceed the cap, the oldest images are replaced with a text placeholder (or removed);
+  `keep_recent` guards the newest ones, client-marked `cache_control` images are pruned last, and
+  message/tool-call structure is preserved. Configured in **Settings → Image context** with
+  per-route overrides (`config.json::image_limits`, read per request). Pruning is logged.
+- **Test lab `image-pruning` scenario** — the agent reads `/api/settings` and reports the limits;
+  the run records `image_prune` (enabled, cap, images pruned during the run) and is judged against
+  it.
+
 - **Personal tools (Tools tab)** — an optional hub for your own small apps. Tools are separate
   GitHub repos with a `tool.json` manifest (`start`, optional `setup`, `health`, `default_port`,
   `env`); install by `owner/repo` (or a local folder) into the repo's `tools/<id>/` root

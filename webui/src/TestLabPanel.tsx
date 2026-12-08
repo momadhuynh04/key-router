@@ -41,6 +41,13 @@ type Run = {
   active: boolean
   passed?: number
   failed?: number
+  image_prune?: {
+    enabled: boolean
+    limit: number
+    keep_recent: number
+    requests: number
+    total_pruned: number
+  }
 }
 
 type Scenario = { id: string; label: string; checks: string[] }
@@ -253,7 +260,9 @@ export default function TestLabPanel() {
           <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-text-secondary">
             {scenario === 'web-search'
               ? 'Run one headless turn that must call the built-in web_search tool and cite real sources. The proxy performs the search, so the run is judged on the URLs the agent reports.'
-              : 'Run one headless agent turn and verify image understanding, file writing, OS/language discovery and a Markdown review.'}
+              : scenario === 'image-pruning'
+                ? 'Run one headless turn that reads the proxy image limits and reports them. The checks compare what the agent saw with the limits the proxy recorded for the run.'
+                : 'Run one headless agent turn and verify image understanding, file writing, OS/language discovery and a Markdown review.'}
             {' '}Model overrides use <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">provider/model</code> and
             bypass Model routing; plain names use the current route.
           </p>
@@ -310,12 +319,12 @@ export default function TestLabPanel() {
             </p>
           </div>
           <div>
-            <label className={labelCls}>Image {scenario === 'web-search' ? '(not used)' : '(optional)'}</label>
+            <label className={labelCls}>Image {scenario === 'web-search' || scenario === 'image-pruning' ? '(not used)' : '(optional)'}</label>
             <input
               ref={fileInputRef}
               type="file"
               accept="image/png,image/jpeg,image/webp,image/gif"
-              disabled={running || scenario === 'web-search'}
+              disabled={running || scenario === 'web-search' || scenario === 'image-pruning'}
               onChange={e => pickImage(e.target.files?.[0])}
               className="hidden"
             />
@@ -323,7 +332,7 @@ export default function TestLabPanel() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={running || scenario === 'web-search'}
+                disabled={running || scenario === 'web-search' || scenario === 'image-pruning'}
                 className="h-9 shrink-0 rounded-full border border-border bg-surface-850 px-4 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:cursor-not-allowed disabled:opacity-40"
               >Choose image…</button>
               <span className="min-w-0 flex-1 truncate text-xs text-text-muted">{image ? image.name : 'No file chosen'}</span>
@@ -362,7 +371,9 @@ export default function TestLabPanel() {
             <p className="mt-2 text-xs text-text-muted">
               {scenario === 'web-search'
                 ? 'Requires SearXNG under Settings → Web search; otherwise the check is skipped.'
-                : `Detected on this machine: ${meta.languages.length ? meta.languages.join(', ') : 'no known toolchains'}`}
+                : scenario === 'image-pruning'
+                  ? 'Uses Settings → Image context. The run passes when the agent reports the limits and pruning was enabled while it ran.'
+                  : `Detected on this machine: ${meta.languages.length ? meta.languages.join(', ') : 'no known toolchains'}`}
             </p>
           </div>
         )}
@@ -384,6 +395,14 @@ export default function TestLabPanel() {
           </div>
 
           {run.error && <div className="mt-3 rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">{run.error}</div>}
+
+          {run.image_prune && (
+            <div className="mt-3 rounded-xl border border-border bg-surface-850 px-3 py-2 text-xs text-text-secondary">
+              Image pruning · {run.image_prune.total_pruned} image(s) pruned over {run.image_prune.requests} request(s)
+              {' · '}cap {run.image_prune.limit}, keep newest {run.image_prune.keep_recent}
+              {' · '}{run.image_prune.enabled ? 'enabled' : 'disabled'}
+            </div>
+          )}
 
           <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
             {run.checks.map(check => (

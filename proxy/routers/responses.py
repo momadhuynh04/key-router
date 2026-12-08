@@ -7,7 +7,7 @@ from config.runtime_settings import get_runtime
 from models.openai_compat import ResponsesRequest
 from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.router import provider_router
-from proxy import websearch
+from proxy import websearch, image_context
 from proxy.errors import openai_error
 from proxy.responses_ingress import (
     responses_to_anthropic,
@@ -49,6 +49,7 @@ async def handle_responses(request: ResponsesRequest):
             if isinstance(t, dict) and t.get("name")
         }
         anthropic_request = responses_to_anthropic(request)
+        image_context.prune(anthropic_request)
         passthrough = get_runtime()["stream_mode"] == "stream"
         if not passthrough:
             websearch.enable(anthropic_request, always=True)
