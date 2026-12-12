@@ -102,6 +102,50 @@ def _anthropic_content_to_openai(role: str, content: Any) -> List[Dict[str, Any]
 
 NO_TOOL_RESULT = "[no result: the tool call did not complete]"
 
+_CONTEXT_ERROR_MARKERS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "exceeds the model's maximum context",
+    "context length exceeded",
+)
+
+
+def _is_context_length_error(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _CONTEXT_ERROR_MARKERS)
+
+
+def _drop_old_images(body: Dict[str, Any], keep: int = 1) -> bool:
+    """Replace all but the newest `keep` image parts with a text placeholder.
+
+    Some providers tokenize a base64 data URL as plain text, so a few screenshots can
+    blow a 1M-token context even though the images are only a couple of MB. Keeping
+    the newest image (the one the model is looking at) is enough to answer.
+    """
+    images: List[tuple[List[Any], int]] = []
+    for message in body.get("messages", []) or []:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for index, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                images.append((content, index))
+    if len(images) <= keep:
+        return False
+    for content, index in images[:-keep]:
+        content[index] = {"type": "text", "text": "[earlier image omitted: conversation context limit]"}
+    return True
+
+
+def _truncate_history(body: Dict[str, Any], keep_last: int = 8) -> bool:
+    """Fallback when there is no image to drop: keep system messages and the tail."""
+    messages = body.get("messages", []) or []
+    if len(messages) <= keep_last:
+        return False
+    system = [message for message in messages if message.get("role") == "system"]
+    body["messages"] = system + messages[-keep_last:]
+    return True
+
 
 def _repair_tool_call_pairing(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Make the history satisfiable by OpenAI's strict tool-call rules.
@@ -432,6 +476,17 @@ class OpenAIBaseProvider(BaseProvider):
                 headers=self._get_headers(),
                 json=request_body,
             )
+            if resp.status_code == 400 and _is_context_length_error(resp.text):
+                if _drop_old_images(request_body) or _truncate_history(request_body):
+                    log_warn(
+                        f"[⚠️] Context length exceeded — retrying without older images/history "
+                        f"model={self.target_model}"
+                    )
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._get_headers(),
+                        json=request_body,
+                    )
             if resp.status_code != 200 and "deepseek" in self.target_model.lower():
                 import pathlib
                 try:
@@ -478,22 +533,42 @@ class OpenAIBaseProvider(BaseProvider):
             except Exception:
                 pass
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
-            async with client.stream(
+            stream_cm = client.stream(
                 "POST",
                 f"{self.base_url}/chat/completions",
                 headers=self._get_headers(),
                 json=request_body,
-            ) as response:
+            )
+            response = await stream_cm.__aenter__()
+            try:
                 if response.status_code != 200:
                     err = (await response.aread()).decode()[:5000] if hasattr(response, 'aread') else ""
-                    if "deepseek" in self.target_model.lower():
-                        import pathlib
-                        try:
-                            pathlib.Path("/tmp/key-router-deepseek-last-stream-error.txt").write_text(err)
-                            pathlib.Path("/tmp/key-router-deepseek-last-stream-request.json").write_text(json.dumps(request_body, ensure_ascii=False, indent=2))
-                        except Exception:
-                            pass
-                    response.raise_for_status()
+                    if _is_context_length_error(err) and (
+                        _drop_old_images(request_body) or _truncate_history(request_body)
+                    ):
+                        log_warn(
+                            f"[⚠️] Context length exceeded — retrying without older images/history "
+                            f"model={self.target_model}"
+                        )
+                        await stream_cm.__aexit__(None, None, None)
+                        stream_cm = client.stream(
+                            "POST",
+                            f"{self.base_url}/chat/completions",
+                            headers=self._get_headers(),
+                            json=request_body,
+                        )
+                        response = await stream_cm.__aenter__()
+                        if response.status_code != 200:
+                            err = (await response.aread()).decode()[:5000] if hasattr(response, 'aread') else ""
+                    if response.status_code != 200:
+                        if "deepseek" in self.target_model.lower():
+                            import pathlib
+                            try:
+                                pathlib.Path("/tmp/key-router-deepseek-last-stream-error.txt").write_text(err)
+                                pathlib.Path("/tmp/key-router-deepseek-last-stream-request.json").write_text(json.dumps(request_body, ensure_ascii=False, indent=2))
+                            except Exception:
+                                pass
+                        response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data: "):
                         continue
@@ -618,6 +693,8 @@ class OpenAIBaseProvider(BaseProvider):
 
                     if chunk.get("usage"):
                         upstream_usage = chunk.get("usage", {})
+            finally:
+                await stream_cm.__aexit__(None, None, None)
 
         if upstream_error:
             raise RuntimeError(f"Upstream error: {upstream_error}")

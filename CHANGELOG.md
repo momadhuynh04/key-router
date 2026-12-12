@@ -45,6 +45,12 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   `view_image` / `write_stdin` tools that code mode hides inside `tools.*`. Without
   `view_image`, a model asked to inspect an image fell back to `echo`-style no-op commands and
   looped instead of looking at the file.
+- **Codex `context_length_exceeded` after viewing images** — `function_call_output` items whose
+  `output` is a list of `input_image` parts (Codex's `view_image` result) were JSON-stringified
+  into a `tool_result` text block, so the raw base64 counted as text tokens and a few screenshots
+  blew the model's 1M context. Image parts now become real image blocks. As a safety net, an
+  OpenAI-compatible provider that answers `context_length_exceeded` retries once after replacing
+  all but the newest image (or truncating the history when there is no image).
 - **400 `provider rejected this request` on parallel tool calls** — Claude Code emits one
   assistant turn per parallel tool call (e.g. two `Read`s), and the OpenAI-compatible history
   then carried two adjacent assistant `tool_calls` messages, which upstreams reject.
@@ -93,7 +99,7 @@ default `28000000`, per-route override supported):
 - Arch Linux, Python **3.14.6**
 - Claude Code **2.1.322**
 - Codex **0.177.0-alpha.2.1** (VS Code extension) and **0.149.0** (CLI)
-- `python -m pytest` — **517 passed**
+- `python -m pytest` — **522 passed**
 - `webui`: `npm run build` + `npm run lint` (0 warnings, 0 errors)
 
 ## [0.1.34] — 2026-12-08

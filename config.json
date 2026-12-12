@@ -10,7 +10,7 @@
       "name": "VS Code",
       "config_dir": "Code",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-12T23:58:23.576104"
+      "last_detected": "2026-12-13T00:20:15.699845"
     },
     "vscodium": {
       "binary": "/usr/bin/codium",
@@ -18,7 +18,7 @@
       "name": "VSCodium",
       "config_dir": "VSCodium",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-12T23:58:23.745867"
+      "last_detected": "2026-12-13T00:20:15.865692"
     },
     "cursor": {
       "binary": "/usr/bin/cursor",
@@ -26,7 +26,7 @@
       "name": "Cursor",
       "config_dir": "Cursor",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-12T23:58:23.961910"
+      "last_detected": "2026-12-13T00:20:16.073870"
     }
   },
   "codex_cli_detected": {

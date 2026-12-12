@@ -5,6 +5,9 @@ from provider.openai_base import (
     _anthropic_content_to_openai,
     _openai_tool_calls_to_anthropic,
     _repair_tool_call_pairing,
+    _is_context_length_error,
+    _drop_old_images,
+    _truncate_history,
     NO_TOOL_RESULT,
     OpenAIBaseProvider
 )
@@ -498,3 +501,78 @@ async def test_anthropic_native_body_drops_extra_body():
     body = await provider.translate_request(request)
 
     assert "extra_body" not in body
+
+
+# ----------------------------------------
+# Context-length recovery
+# ----------------------------------------
+
+def test_is_context_length_error():
+    assert _is_context_length_error('{"code": "context_length_exceeded"}')
+    assert _is_context_length_error("This request exceeds the model's maximum context length")
+    assert not _is_context_length_error("insufficient tool messages")
+
+
+def test_drop_old_images_keeps_the_newest():
+    body = {"messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "old"},
+            {"type": "image_url", "image_url": {"url": "data:old"}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "new"},
+            {"type": "image_url", "image_url": {"url": "data:new"}},
+        ]},
+    ]}
+
+    assert _drop_old_images(body) is True
+    assert body["messages"][0]["content"][1] == {
+        "type": "text", "text": "[earlier image omitted: conversation context limit]"
+    }
+    assert body["messages"][1]["content"][1]["image_url"]["url"] == "data:new"
+
+
+def test_truncate_history_keeps_system_and_tail():
+    body = {"messages": [{"role": "system", "content": "sys"}] + [
+        {"role": "user", "content": str(i)} for i in range(10)
+    ]}
+
+    assert _truncate_history(body, keep_last=3) is True
+    assert body["messages"][0] == {"role": "system", "content": "sys"}
+    assert [m["content"] for m in body["messages"][1:]] == ["7", "8", "9"]
+
+
+@pytest.mark.asyncio
+@patch('httpx.AsyncClient.post')
+async def test_generate_retries_on_context_length(mock_post):
+    error_response = MagicMock()
+    error_response.status_code = 400
+    error_response.text = '{"error":{"code":"context_length_exceeded"}}'
+
+    ok_response = MagicMock()
+    ok_response.status_code = 200
+    ok_response.raise_for_status.return_value = None
+    ok_response.json.return_value = {
+        "id": "x", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }
+    mock_post.side_effect = [error_response, ok_response]
+
+    body = {"messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "old"},
+            {"type": "image_url", "image_url": {"url": "data:old"}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "new"},
+            {"type": "image_url", "image_url": {"url": "data:new"}},
+        ]},
+    ]}
+    provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="test")
+    response = await provider.generate(body)
+
+    assert response.content[0]["text"] == "ok"
+    assert mock_post.await_count == 2
+    resent = mock_post.call_args_list[1].kwargs["json"]
+    assert resent["messages"][0]["content"][1]["type"] == "text"
+    assert resent["messages"][1]["content"][1]["image_url"]["url"] == "data:new"

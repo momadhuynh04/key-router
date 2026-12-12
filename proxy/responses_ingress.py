@@ -529,12 +529,16 @@ def responses_to_anthropic(req: ResponsesRequest) -> AnthropicRequest:
 
             elif item_type == "function_call_output":
                 output = item.get("output", "")
-                if not isinstance(output, str):
-                    output = json.dumps(output)
+                if isinstance(output, list):
+                    # Codex's view_image returns typed parts; stringifying them would turn
+                    # the base64 data URL into plain text and blow the model's context.
+                    content: Any = _parts_to_blocks(output) or output
+                else:
+                    content = output if isinstance(output, str) else json.dumps(output)
                 messages.append(Message(role="user", content=[{
                     "type": "tool_result",
                     "tool_use_id": item.get("call_id", ""),
-                    "content": output
+                    "content": content
                 }]))
 
             elif item_type == "reasoning":

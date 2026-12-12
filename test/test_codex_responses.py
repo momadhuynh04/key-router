@@ -273,6 +273,31 @@ def test_custom_exec_tool_gets_exec_command_schema():
     names = {t["name"] for t in result.tools or []}
     assert {"view_image", "write_stdin"} <= names
 
+
+def test_function_call_output_images_become_image_blocks():
+    """`view_image` returns typed parts; stringifying them sends base64 as text."""
+    req = _build_request(input=[
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"}]},
+        {"type": "function_call", "name": "view_image", "arguments": "{}", "call_id": "c1"},
+        {"type": "function_call_output", "call_id": "c1", "output": [
+            {"type": "input_image", "image_url": "data:image/png;base64,AAA"},
+        ]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ok"}]},
+    ])
+    result = responses_to_anthropic(req)
+    tool_results = [
+        block
+        for message in result.messages
+        if isinstance(message.content, list)
+        for block in message.content
+        if isinstance(block, dict) and block.get("type") == "tool_result"
+    ]
+    assert len(tool_results) == 1
+    content = tool_results[0]["content"]
+    assert isinstance(content, list)
+    assert content[0]["type"] == "image"
+    assert content[0]["source"]["data"] == "AAA"
+
 def test_request_max_output_tokens_and_reasoning_effort():
     req = _build_request(max_output_tokens=256, reasoning={"effort": "high"})
     result = responses_to_anthropic(req)
