@@ -18,12 +18,14 @@ DEFAULTS: Dict[str, Any] = {
     "max_images": 100,
     "keep_recent": 1,
     "placeholder": True,
+    "max_bytes": 28_000_000,
     "routes": {},
 }
 
 MAX_IMAGES_LIMIT = 1000
 MAX_KEEP_RECENT = 50
-ROUTE_KEYS = ("enable", "max_images", "keep_recent", "placeholder")
+MAX_BYTES_LIMIT = 200_000_000
+ROUTE_KEYS = ("enable", "max_images", "keep_recent", "placeholder", "max_bytes")
 
 
 def _get_config_path() -> str:
@@ -69,7 +71,11 @@ def _coerce_route(raw: Any) -> Dict[str, Any]:
     for name in ("enable", "placeholder"):
         if isinstance(raw.get(name), bool):
             route[name] = raw[name]
-    for name, high in (("max_images", MAX_IMAGES_LIMIT), ("keep_recent", MAX_KEEP_RECENT)):
+    for name, high in (
+        ("max_images", MAX_IMAGES_LIMIT),
+        ("keep_recent", MAX_KEEP_RECENT),
+        ("max_bytes", MAX_BYTES_LIMIT),
+    ):
         number = _bounded(raw.get(name), high)
         if number is not None:
             route[name] = number
@@ -85,7 +91,11 @@ def _coerce(raw: Any) -> Dict[str, Any]:
     for name in ("enable", "placeholder"):
         if isinstance(raw.get(name), bool):
             limits[name] = raw[name]
-    for name, high in (("max_images", MAX_IMAGES_LIMIT), ("keep_recent", MAX_KEEP_RECENT)):
+    for name, high in (
+        ("max_images", MAX_IMAGES_LIMIT),
+        ("keep_recent", MAX_KEEP_RECENT),
+        ("max_bytes", MAX_BYTES_LIMIT),
+    ):
         number = _bounded(raw.get(name, DEFAULTS[name]), high)
         if number is not None:
             limits[name] = number
@@ -125,7 +135,11 @@ def set_limits(patch: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(value, bool):
             raise ValueError(f"{name} must be true or false")
         updates[name] = value
-    for name, high in (("max_images", MAX_IMAGES_LIMIT), ("keep_recent", MAX_KEEP_RECENT)):
+    for name, high in (
+        ("max_images", MAX_IMAGES_LIMIT),
+        ("keep_recent", MAX_KEEP_RECENT),
+        ("max_bytes", MAX_BYTES_LIMIT),
+    ):
         if name not in patch:
             continue
         value = patch[name]

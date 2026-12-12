@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -50,6 +50,7 @@ class ImageLimitValue(BaseModel):
     max_images: int
     keep_recent: int
     placeholder: bool
+    max_bytes: Optional[int] = None
     routes: Dict[str, Dict[str, Any]] = {}
 
 
@@ -212,13 +213,16 @@ async def set_runtime(body: RuntimeValue):
 @router.put("/api/settings/image-limits")
 async def set_image_limits(body: ImageLimitValue):
     try:
-        image_limits.set_limits({
+        patch = {
             "enable": body.enable,
             "max_images": body.max_images,
             "keep_recent": body.keep_recent,
             "placeholder": body.placeholder,
             "routes": body.routes,
-        })
+        }
+        if body.max_bytes is not None:
+            patch["max_bytes"] = body.max_bytes
+        image_limits.set_limits(patch)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _settings_dto()

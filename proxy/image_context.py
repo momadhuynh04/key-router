@@ -100,6 +100,18 @@ def count_images(request: AnthropicRequest) -> int:
     return len(_image_locations(request))
 
 
+def _image_bytes(location: Tuple[List[Dict[str, Any]], int]) -> int:
+    """Approximate UTF-8 size of one image block's payload (base64 or URL)."""
+    container, index = location
+    source = container[index].get("source") or {}
+    data = source.get("data") or source.get("url") or ""
+    return len(data) if isinstance(data, str) else 0
+
+
+def _total_image_bytes(locations: List[Tuple[List[Dict[str, Any]], int]]) -> int:
+    return sum(_image_bytes(location) for location in locations)
+
+
 def _is_protected(location: Tuple[List[Dict[str, Any]], int]) -> bool:
     """An image the client marked `cache_control` is a deliberate reference."""
     container, index = location
@@ -135,6 +147,9 @@ def prune(request: AnthropicRequest, limit_override: Optional[Dict[str, Any]] = 
     route = route_key_for(request.model)
     limits = limit_override or image_limits.limits_for(route)
     total = count_images(request)
+    max_bytes = int(limits.get("max_bytes") or 0)
+    locations = _image_locations(request)
+    bytes_before = _total_image_bytes(locations)
     report = {
         "model": request.model,
         "route": route,
@@ -142,6 +157,9 @@ def prune(request: AnthropicRequest, limit_override: Optional[Dict[str, Any]] = 
         "after": total,
         "pruned": 0,
         "limit": limits["max_images"],
+        "max_bytes": max_bytes,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_before,
         "enabled": bool(limits["enable"]),
         "protected": 0,
     }
@@ -156,23 +174,35 @@ def prune(request: AnthropicRequest, limit_override: Optional[Dict[str, Any]] = 
     # one that may still be rejected.
     allowed = max(limit, keep_recent)
     report["protected"] = min(keep_recent, total)
-    if total <= allowed:
+    over_count = total > allowed
+    over_bytes = max_bytes > 0 and bytes_before > max_bytes
+    if not over_count and not over_bytes:
         _record(report)
         return report
 
-    locations = _image_locations(request)
     # Oldest first; explicitly protected images (client `cache_control`) go last
     # so they survive while anything unprotected can still pay for the cap.
     candidates = locations[: max(0, len(locations) - keep_recent)]
     candidates.sort(key=lambda location: 1 if _is_protected(location) else 0)
-    drop = candidates[: total - allowed]
+    drop: List[Tuple[List[Dict[str, Any]], int]] = []
+    remaining = bytes_before
+    for location in candidates:
+        if len(drop) >= total - allowed and not (max_bytes > 0 and remaining > max_bytes):
+            break
+        drop.append(location)
+        remaining -= _image_bytes(location)
+
+    if not drop:
+        _record(report)
+        return report
     _apply(drop, allowed, bool(limits["placeholder"]))
 
     report["after"] = total - len(drop)
     report["pruned"] = len(drop)
+    report["bytes_after"] = remaining
     log_info(
         f"[🖼️] Pruned {report['pruned']} of {total} image(s) "
-        f"(route={report['route']}, limit={limit}, kept={report['after']})"
+        f"(route={report['route']}, limit={limit}, bytes_limit={max_bytes}, kept={report['after']})"
     )
     _record(report)
     return report

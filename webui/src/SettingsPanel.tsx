@@ -23,13 +23,14 @@ type RuntimeSettings = {
   rate_limit_max_wait_sec: number
 }
 
-type RouteLimit = { enable?: boolean; max_images?: number; keep_recent?: number; placeholder?: boolean }
+type RouteLimit = { enable?: boolean; max_images?: number; keep_recent?: number; placeholder?: boolean; max_bytes?: number }
 
 type ImageLimits = {
   enable: boolean
   max_images: number
   keep_recent: number
   placeholder: boolean
+  max_bytes: number
   routes: Record<string, RouteLimit>
 }
 
@@ -566,6 +567,17 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
                 max={50}
                 value={imageLimits?.keep_recent ?? 0}
                 onChange={e => patchImageLimits({ keep_recent: Number(e.target.value) || 1 })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Max image payload (bytes)</label>
+              <input
+                type="number"
+                min={1}
+                max={200000000}
+                value={imageLimits?.max_bytes ?? 0}
+                onChange={e => patchImageLimits({ max_bytes: Number(e.target.value) || 1 })}
                 className={inputCls}
               />
             </div>

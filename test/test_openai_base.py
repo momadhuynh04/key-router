@@ -133,6 +133,58 @@ def test_repair_tool_call_pairing_drops_orphan_tool_message():
     assert _repair_tool_call_pairing(messages) == [{"role": "user", "content": "hi"}]
 
 
+def test_repair_tool_call_pairing_merges_parallel_assistant_turns():
+    """Claude Code emits one assistant turn per parallel Read; OpenAI rejects two in a row."""
+    messages = [
+        {"role": "user", "content": "read both"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+        ]},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "b", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "tool", "tool_call_id": "b", "content": "ok"},
+    ]
+    repaired = _repair_tool_call_pairing(messages)
+
+    assert [m["role"] for m in repaired] == ["user", "assistant", "tool", "tool"]
+    assert [call["id"] for call in repaired[1]["tool_calls"]] == ["a", "b"]
+
+
+def test_repair_tool_call_pairing_defers_user_images_until_after_tools():
+    """A tool_result image becomes a follow-up user message; it must not split the tool block."""
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "a", "content": ""},
+        {"role": "user", "content": [{"type": "text", "text": "[images returned by tool call]"}]},
+        {"role": "tool", "tool_call_id": "b", "content": ""},
+        {"role": "user", "content": [{"type": "text", "text": "[images returned by tool call]"}]},
+    ]
+    repaired = _repair_tool_call_pairing(messages)
+
+    assert [m["role"] for m in repaired] == ["assistant", "tool", "tool", "user", "user"]
+
+
+def test_repair_tool_call_pairing_keeps_real_results_when_parallel():
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+        ]},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "b", "type": "function", "function": {"name": "Read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "a", "content": "file-a"},
+        {"role": "tool", "tool_call_id": "b", "content": "file-b"},
+    ]
+    repaired = _repair_tool_call_pairing(messages)
+
+    assert [m["content"] for m in repaired if m["role"] == "tool"] == ["file-a", "file-b"]
+
+
 def test_repair_tool_call_pairing_fills_the_gap_before_user_text():
     messages = [
         {"role": "assistant", "content": "", "tool_calls": [

@@ -95,6 +95,39 @@ def test_image_only_message_is_never_emptied():
     assert request.messages[1].content[0]["type"] == "image"
 
 
+def test_prune_enforces_byte_budget():
+    big = "x" * 600
+    request = _request(
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big + "1"}}],
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big + "2"}}],
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big + "3"}}],
+    )
+    report = image_context.prune(request, {
+        "enable": True, "max_images": 100, "keep_recent": 1, "placeholder": True, "max_bytes": 1500,
+    })
+
+    assert report["pruned"] == 1
+    assert report["bytes_before"] > 1500
+    assert report["bytes_after"] <= 1500
+    assert _images_in(request) == 2
+
+
+def test_byte_budget_respects_keep_recent():
+    big = "x" * 600
+    request = _request(
+        [{"type": "image", "source": {"type": "base64", "data": big + "1"}}],
+        [{"type": "image", "source": {"type": "base64", "data": big + "2"}}],
+    )
+    report = image_context.prune(request, {
+        "enable": True, "max_images": 100, "keep_recent": 1, "placeholder": True, "max_bytes": 100,
+    })
+
+    # Every candidate is older than the newest kept image; only the oldest may go.
+    assert report["pruned"] == 1
+    assert _images_in(request) == 1
+    assert request.messages[1].content[0]["type"] == "image"
+
+
 def test_protected_images_survive_pruning():
     protected = {**_image(1), "cache_control": {"type": "ephemeral"}}
     request = _request([protected, _image(2)], [_image(3)])

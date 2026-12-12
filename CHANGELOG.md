@@ -7,8 +7,56 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ## [Unreleased]
 
+### Added
+
+- **Image byte budget** — image pruning was count-only (`max_images`), so a session with ~70
+  screenshots (~33 MB) stayed under the 100-image cap but still exceeded the upstream's 32 MB
+  body limit. `config.json::image_limits::max_bytes` (default **28 MB**) now caps the total image
+  payload; the oldest images are dropped until the request fits, keeping `keep_recent` and
+  `cache_control` images. Per-route overrides work the same way, and the value is editable in
+  **Settings → Image context**.
+- **OpenRouter mandatory-reasoning diagnostics** — the adapters query `/v1/model/<id>` once per
+  model (cached for an hour, failures treated as non-mandatory) to learn whether reasoning can be
+  disabled. See the fixes below for how that is applied.
+
 ### Fixed
 
+- **`400 Reasoning is mandatory…` on OpenRouter models that cannot disable reasoning** —
+  models such as `meta/muse-ember-1.1:free`, `minimax/minimax-m2.5` and Claude on OpenRouter
+  report `reasoning.mandatory = true`. Claude Code sends `thinking: {type: "disabled"}` on its
+  small non-agentic calls (`tools=0, max_tokens=64`), which OpenRouter rejects with
+  `400 Reasoning is mandatory for this endpoint and cannot be disabled.` On Chat Completions the
+  same faulty assumption shows up differently: the model spends the tiny budget thinking and
+  returns empty content with `finish_reason: "length"`. The OpenRouter adapters now re-enable
+  reasoning (`thinking` on Messages, `reasoning` on Chat) and raise `max_tokens` above the
+  reasoning budget so a visible answer still fits.
+- **Codex tool-call loop on mandatory-reasoning models** — with `codex` routed to a model such as
+  `openrouter/meta/muse-ember-1.1:free`, Codex omits `max_output_tokens`. The model then reasoned
+  at its default effort, consumed the whole output budget, and returned `exec_command` with empty
+  `arguments`, so Codex failed to parse the call and retried indefinitely (the UI showed repeated
+  narration messages). A missing `max_tokens` is now handled like a tiny one for mandatory models:
+  reasoning is capped (`reasoning.max_tokens`) and the request gets a normal agentic floor
+  (`max_tokens: 8192`).
+- **Codex code-mode `exec` tool** — the VS Code extension sends a freeform `custom` tool named
+  `exec` (raw JavaScript) inside an `additional_tools` input item, with no JSON parameter schema.
+  The proxy renamed it to `exec_command` but attached an empty schema, so models answered
+  `exec_command` with `arguments: {}` and Codex looped on `missing field 'cmd'`. The mapping now
+  carries the real `exec_command` schema (`cmd` required) and also exposes the direct
+  `view_image` / `write_stdin` tools that code mode hides inside `tools.*`. Without
+  `view_image`, a model asked to inspect an image fell back to `echo`-style no-op commands and
+  looped instead of looking at the file.
+- **400 `provider rejected this request` on parallel tool calls** — Claude Code emits one
+  assistant turn per parallel tool call (e.g. two `Read`s), and the OpenAI-compatible history
+  then carried two adjacent assistant `tool_calls` messages, which upstreams reject.
+  `_repair_tool_call_pairing` now merges consecutive assistant tool turns and defers user
+  messages (the image follow-ups from `tool_result` blocks) until after the whole tool block,
+  so the real results are no longer replaced by "no result" placeholders.
+- **400 on Codex with large tool sets** — Codex sends namespaced tools; Gmail and Calendar both
+  expose `_get_profile`, and OpenAI-compatible upstreams reject duplicate function names.
+  `_unwrap_additional_tools` now keeps the first occurrence of each name.
+- **Request body over the upstream 32 MB limit** — see the image byte budget above; a long
+  session now prunes down to the configured payload instead of failing with
+  `invalid_request_error, param: messages`.
 - **`start.sh` / `dev.sh` work when double-clicked** — a file manager runs the script with an
   arbitrary working directory, so the relative `venv/bin/activate` check failed. Both scripts now
   `cd` to their own directory (resolving symlinks) before doing anything, so they run from anywhere.
@@ -21,6 +69,32 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   invisible. Both scripts re-exec inside a terminal emulator (Konsole, GNOME Terminal,
   xfce4-terminal, `x-terminal-emulator`, Alacritty, Kitty, xterm) and pause on failure so the error
   stays readable.
+
+### Configuration
+
+`config.json::image_limits` now accepts `max_bytes` (bytes of image payload per request,
+default `28000000`, per-route override supported):
+
+```json
+{
+  "image_limits": {
+    "enable": true,
+    "max_images": 100,
+    "keep_recent": 1,
+    "placeholder": true,
+    "max_bytes": 28000000,
+    "routes": {}
+  }
+}
+```
+
+### Tested with
+
+- Arch Linux, Python **3.14.6**
+- Claude Code **2.1.322**
+- Codex **0.177.0-alpha.2.1** (VS Code extension) and **0.149.0** (CLI)
+- `python -m pytest` — **517 passed**
+- `webui`: `npm run build` + `npm run lint` (0 warnings, 0 errors)
 
 ## [0.1.34] — 2026-12-08
 

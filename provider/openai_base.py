@@ -107,37 +107,70 @@ def _repair_tool_call_pairing(messages: List[Dict[str, Any]]) -> List[Dict[str, 
     """Make the history satisfiable by OpenAI's strict tool-call rules.
 
     Every assistant `tool_calls` entry must be followed by one `tool` message per
-    id, with nothing in between. Anthropic history can violate both halves: an
-    interrupted tool call never gets a `tool_result`, and a user turn can carry
-    text alongside `tool_result` blocks. Either one makes the upstream reject the
-    whole request ("insufficient tool messages following tool_calls message").
+    id, with nothing in between. Anthropic history can violate that in several ways:
+
+    - an interrupted tool call never gets a `tool_result` (fill a placeholder),
+    - a user turn can carry text alongside `tool_result` blocks (move the text after
+      the tool messages),
+    - parallel tool calls arrive as *consecutive assistant messages* (Claude Code
+      emits one assistant turn per parallel `Read`). OpenAI rejects two adjacent
+      assistant `tool_calls` turns, so they are merged into one.
+    - a `tool_result` that returns images produces a `tool` message followed by a
+      user image message, which otherwise lands between two tool messages. Any user
+      messages found while collecting a tool turn are deferred until after it.
     """
     repaired: List[Dict[str, Any]] = []
     index = 0
-    while index < len(messages):
+    total = len(messages)
+    while index < total:
         message = messages[index]
         index += 1
-        if message.get("role") != "assistant" or not message.get("tool_calls"):
-            if message.get("role") != "tool":
-                repaired.append(message)
+        if message.get("role") == "tool":
             continue
-        repaired.append(message)
+        if message.get("role") != "assistant":
+            repaired.append(message)
+            continue
+
+        merged_calls = list(message.get("tool_calls") or [])
+        content_parts: List[str] = []
+        if isinstance(message.get("content"), str) and message["content"]:
+            content_parts.append(message["content"])
+        # Fold a run of consecutive assistant turns when any of them calls tools.
+        while index < total and messages[index].get("role") == "assistant":
+            following = messages[index]
+            following_calls = following.get("tool_calls") or []
+            if not (merged_calls or following_calls):
+                break
+            index += 1
+            merged_calls.extend(following_calls)
+            if isinstance(following.get("content"), str) and following["content"]:
+                content_parts.append(following["content"])
+
+        if not merged_calls:
+            repaired.append(message)
+            continue
+
+        repaired.append({**message, "content": "\n".join(content_parts), "tool_calls": merged_calls})
         expected: List[str] = []
-        for call in message.get("tool_calls") or []:
+        for call in merged_calls:
             call_id = call.get("id")
             if call_id and call_id not in expected:
                 expected.append(call_id)
-        answered: set[str] = set()
-        while index < len(messages) and messages[index].get("role") == "tool":
-            tool_message = messages[index]
+
+        found: Dict[str, Dict[str, Any]] = {}
+        deferred: List[Dict[str, Any]] = []
+        while index < total and messages[index].get("role") in ("tool", "user"):
+            candidate = messages[index]
             index += 1
-            call_id = tool_message.get("tool_call_id")
-            if call_id in expected and call_id not in answered:
-                answered.add(call_id)
-                repaired.append(tool_message)
+            if candidate.get("role") == "tool":
+                call_id = candidate.get("tool_call_id")
+                if call_id in expected and call_id not in found:
+                    found[call_id] = candidate
+            else:
+                deferred.append(candidate)
         for call_id in expected:
-            if call_id not in answered:
-                repaired.append({"role": "tool", "tool_call_id": call_id, "content": NO_TOOL_RESULT})
+            repaired.append(found.get(call_id) or {"role": "tool", "tool_call_id": call_id, "content": NO_TOOL_RESULT})
+        repaired.extend(deferred)
     return repaired
 
 

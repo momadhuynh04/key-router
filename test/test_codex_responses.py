@@ -238,6 +238,41 @@ def test_request_non_function_tools_skipped():
     result = responses_to_anthropic(req)
     assert result.tools is None
 
+
+def test_request_deduplicates_namespaced_tool_names():
+    """Gmail and Calendar namespaces both define `_get_profile`; upstreams reject duplicates."""
+    req = _build_request(tools=[
+        {"type": "namespace", "name": "gmail", "tools": [
+            {"type": "function", "name": "_get_profile", "parameters": {"type": "object", "properties": {}}},
+        ]},
+        {"type": "namespace", "name": "calendar", "tools": [
+            {"type": "function", "name": "_get_profile", "parameters": {"type": "object", "properties": {}}},
+            {"type": "function", "name": "_list_calendars", "parameters": {"type": "object", "properties": {}}},
+        ]},
+    ])
+    result = responses_to_anthropic(req)
+    names = [tool["name"] for tool in result.tools or []]
+    assert names == ["_get_profile", "_list_calendars"]
+
+
+def test_custom_exec_tool_gets_exec_command_schema():
+    """Codex code mode sends a freeform `custom exec` with no JSON schema.
+
+    It is exposed as `exec_command`; without the real schema weak models answer with
+    `arguments: {}`, which Codex cannot parse.
+    """
+    req = _build_request(tools=[
+        {"type": "namespace", "name": "functions", "tools": [
+            {"type": "custom", "name": "exec", "description": "Run JavaScript"},
+        ]},
+    ])
+    result = responses_to_anthropic(req)
+    tool = next(t for t in result.tools or [] if t["name"] == "exec_command")
+    assert "cmd" in tool["input_schema"]["properties"]
+    assert tool["input_schema"]["required"] == ["cmd"]
+    names = {t["name"] for t in result.tools or []}
+    assert {"view_image", "write_stdin"} <= names
+
 def test_request_max_output_tokens_and_reasoning_effort():
     req = _build_request(max_output_tokens=256, reasoning={"effort": "high"})
     result = responses_to_anthropic(req)

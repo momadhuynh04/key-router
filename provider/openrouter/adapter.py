@@ -1,4 +1,5 @@
 import json
+import time
 import httpx
 from typing import AsyncIterator, Dict, Any
 from provider.base import BaseProvider
@@ -6,6 +7,46 @@ from provider.openai_base import OpenAIBaseProvider
 from config.secrets import get_builtin_key, get_builtin_base_url
 from models.anthropic import AnthropicRequest, AnthropicResponse
 from models.events import SSEEvent
+
+
+# Some OpenRouter models (Meta Muse Ember, MiniMax M2.5, Claude via OpenRouter, …)
+# report `reasoning.mandatory = true` and reject `thinking: {type: "disabled"}`
+# with HTTP 400 "Reasoning is mandatory for this endpoint and cannot be disabled."
+# Claude Code sends that field on its small non-agentic calls (max_tokens=64), so the
+# proxy must re-enable reasoning and leave enough room for the visible answer.
+_REASONING_CACHE_TTL = 3600.0
+_DEFAULT_REASONING_BUDGET = 1024
+_ANSWER_ROOM = 1024
+# Codex omits max_output_tokens entirely; a mandatory-reasoning model then reasons
+# at its default effort and can truncate the answer/tool arguments. Give it a normal
+# agentic output cap instead of leaving the upstream default in place.
+_MISSING_MAX_TOKENS_FLOOR = 8192
+_reasoning_cache: Dict[str, tuple[float, bool]] = {}
+
+
+async def _reasoning_is_mandatory(model: str, base_url: str, headers: Dict[str, str]) -> bool:
+    """Whether OpenRouter refuses to disable reasoning for this model.
+
+    Metadata comes from OpenRouter's per-model endpoint (`/v1/model/<id>`), which carries
+    a `reasoning` object with a `mandatory` flag. Results are cached per model so the
+    lookup runs at most once per TTL; any failure is treated as "not mandatory" so a
+    metadata outage never breaks a request (the old behaviour was a loud 400, not worse).
+    """
+    now = time.monotonic()
+    cached = _reasoning_cache.get(model)
+    if cached and now - cached[0] < _REASONING_CACHE_TTL:
+        return cached[1]
+    mandatory = False
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{base_url}/v1/model/{model}", headers=headers)
+            if resp.status_code == 200:
+                reasoning = (resp.json().get("data") or {}).get("reasoning") or {}
+                mandatory = bool(reasoning.get("mandatory"))
+    except Exception:
+        mandatory = False
+    _reasoning_cache[model] = (now, mandatory)
+    return mandatory
 
 
 class OpenRouterProvider(OpenAIBaseProvider):
@@ -25,6 +66,31 @@ class OpenRouterProvider(OpenAIBaseProvider):
             "X-Title": "key-router Proxy"
         })
         return headers
+
+    async def translate_request(self, anthropic_request: AnthropicRequest) -> Dict[str, Any]:
+        body = await super().translate_request(anthropic_request)
+        # Same mandatory-reasoning quirk as the Anthropic-native path, but on Chat
+        # Completions a tiny `max_tokens` silently yields an empty answer
+        # (`finish_reason: "length"`) instead of a 400. Codex also omits
+        # `max_output_tokens`, which leaves the model's default reasoning effort to
+        # consume the whole budget and truncate tool-call arguments mid-object.
+        max_tokens = body.get("max_tokens")
+        if isinstance(max_tokens, int) and max_tokens >= _DEFAULT_REASONING_BUDGET + _ANSWER_ROOM:
+            return body
+        meta_base = get_builtin_base_url("openrouter").rstrip("/")
+        if not await _reasoning_is_mandatory(self.target_model, meta_base, self._get_headers()):
+            return body
+        budget = _DEFAULT_REASONING_BUDGET
+        req_thinking = anthropic_request.thinking
+        if req_thinking is not None and req_thinking.type == "enabled" and req_thinking.budget_tokens:
+            budget = max(_DEFAULT_REASONING_BUDGET, req_thinking.budget_tokens)
+        # OpenRouter accepts `reasoning.effort` OR `reasoning.max_tokens`, not both.
+        body.pop("reasoning_effort", None)
+        body.setdefault("reasoning", {"max_tokens": budget})
+        needed = _MISSING_MAX_TOKENS_FLOOR if max_tokens is None else budget + _ANSWER_ROOM
+        if not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < needed:
+            body["max_tokens"] = needed
+        return body
 
 
 class OpenRouterAnthropicProvider(BaseProvider):
@@ -77,6 +143,32 @@ class OpenRouterAnthropicProvider(BaseProvider):
                     clean_schema(t)
         body["tools"] = tools
 
+    async def _ensure_mandatory_reasoning(self, body: Dict[str, Any], anthropic_request: AnthropicRequest) -> None:
+        """Re-enable reasoning for models that refuse to disable it.
+
+        Only bodies that either disable thinking or ask for a very small answer are
+        checked, so ordinary requests never pay for the metadata round-trip. When the
+        model is mandatory, reasoning is turned on and `max_tokens` is raised above the
+        reasoning budget — otherwise the model spends the whole budget thinking and
+        returns an empty answer with `stop_reason: max_tokens`.
+        """
+        thinking = body.get("thinking")
+        disabled = isinstance(thinking, dict) and thinking.get("type") == "disabled"
+        max_tokens = body.get("max_tokens")
+        tiny_budget = not isinstance(max_tokens, int) or max_tokens < _DEFAULT_REASONING_BUDGET + _ANSWER_ROOM
+        if not (disabled or tiny_budget):
+            return
+        if not await _reasoning_is_mandatory(self.target_model, self.base_url, self._get_headers()):
+            return
+        budget = _DEFAULT_REASONING_BUDGET
+        req_thinking = anthropic_request.thinking
+        if req_thinking is not None and req_thinking.type == "enabled" and req_thinking.budget_tokens:
+            budget = max(_DEFAULT_REASONING_BUDGET, req_thinking.budget_tokens)
+        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        needed = _MISSING_MAX_TOKENS_FLOOR if max_tokens is None else budget + _ANSWER_ROOM
+        if not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < needed:
+            body["max_tokens"] = needed
+
     async def translate_request(self, anthropic_request: AnthropicRequest) -> Dict[str, Any]:
         body = anthropic_request.model_dump(exclude_none=True)
         body.pop("extra_body", None)
@@ -94,6 +186,7 @@ class OpenRouterAnthropicProvider(BaseProvider):
         if "cohere" in self.target_model.lower() or "north" in self.target_model.lower():
             body.pop("extra_body", None)
             body.pop("chat_template_kwargs", None)
+        await self._ensure_mandatory_reasoning(body, anthropic_request)
         return body
 
     async def translate_response(self, provider_response: Dict[str, Any]) -> AnthropicResponse:

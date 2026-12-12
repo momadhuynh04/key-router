@@ -307,9 +307,11 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     with a text placeholder (or drops them), never removes messages, never touches
     `tool_use`/`tool_result` pairing, always keeps the newest `keep_recent` images, and prunes
     `cache_control`-marked images last. Limits live in `config.json::image_limits`
-    (`enable`, `max_images`, `keep_recent`, `placeholder`, per-route `routes`) and are read per
-    request. A one-off prune on a retried turn is fine (the object is mutated once), but never
-    call it twice on the same request.
+    (`enable`, `max_images`, `keep_recent`, `placeholder`, `max_bytes`, per-route `routes`) and
+    are read per request. `max_bytes` caps the total image payload so a request cannot exceed an
+    upstream's body limit (e.g. 32 MB) before the image-count cap is reached. A one-off prune on
+    a retried turn is fine (the object is mutated once), but never call it twice on the same
+    request.
 20. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
     not need the bridge process. Scenarios are `quick-check` (image, HTML, OS/languages, Markdown
     review), `web-search` (the agent must call `web_search`; the run is judged on the URLs it

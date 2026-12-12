@@ -232,9 +232,63 @@ def _new_item_id(prefix: str) -> str:
 # Request translation: Responses → Anthropic Messages
 # ---------------------------------------------------------------------------
 
+# Codex's "code mode" sends a freeform `custom` tool named `exec` (raw JavaScript) in an
+# `additional_tools` item, without a JSON parameter schema. The proxy maps it to the
+# `exec_command` function Codex dispatches directly; give it the real schema so weak
+# models know `cmd` is required instead of emitting `arguments: {}`.
+EXEC_COMMAND_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "cmd": {"type": "string", "description": "Shell command to execute."},
+        "justification": {"type": "string"},
+        "login": {"type": "boolean"},
+        "max_output_tokens": {"type": "number"},
+        "prefix_rule": {"type": "array", "items": {"type": "string"}},
+        "sandbox_permissions": {"type": "string", "enum": ["use_default", "require_escalated"]},
+        "shell": {"type": "string"},
+        "tty": {"type": "boolean"},
+        "workdir": {"type": "string"},
+        "yield_time_ms": {"type": "number"},
+    },
+    "required": ["cmd"],
+    "additionalProperties": False,
+}
+
+# Direct Codex tools that live behind the code-mode `exec` tool. Exposing them as
+# regular functions lets a model inspect images (and poll sessions) without writing
+# JavaScript; without `view_image` a model that cannot see the file falls back to
+# `echo`-style no-ops and loops.
+VIEW_IMAGE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": "Local filesystem path to an image file."},
+    },
+    "required": ["path"],
+    "additionalProperties": False,
+}
+
+WRITE_STDIN_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "chars": {"type": "string"},
+        "max_output_tokens": {"type": "number"},
+        "session_id": {"type": "number"},
+        "yield_time_ms": {"type": "number"},
+    },
+    "required": ["session_id"],
+    "additionalProperties": False,
+}
+
+
 def _unwrap_additional_tools(items: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-    """Flatten Codex additional_tools / namespace / custom grouping into flat function-like dicts."""
+    """Flatten Codex additional_tools / namespace / custom grouping into flat function-like dicts.
+
+    Namespaced tools can share a bare name (`_get_profile` exists in both the Gmail and
+    Calendar namespaces). OpenAI-compatible upstreams reject duplicate function names, so
+    keep the first occurrence and drop the rest.
+    """
     flat: List[Dict[str, Any]] = []
+    seen: set[str] = set()
     for t in items or []:
         if not isinstance(t, dict):
             continue
@@ -253,11 +307,35 @@ def _unwrap_additional_tools(items: Optional[List[Dict[str, Any]]]) -> List[Dict
                 "type": "function",
                 "name": name,
                 "description": t.get("description", ""),
-                "parameters": t.get("parameters") or t.get("input_schema") or {"type": "object", "properties": {}},
+                "parameters": t.get("parameters") or t.get("input_schema") or (
+                    EXEC_COMMAND_SCHEMA if name == "exec_command" else {"type": "object", "properties": {}}
+                ),
             })
+            if name == "exec_command":
+                # Code mode hides the direct tools inside `tools.*`; expose the ones
+                # models need most so they do not fall back to shell no-ops.
+                flat.append({
+                    "type": "function",
+                    "name": "view_image",
+                    "description": "View a local image file from the filesystem when visual inspection is needed.",
+                    "parameters": VIEW_IMAGE_SCHEMA,
+                })
+                flat.append({
+                    "type": "function",
+                    "name": "write_stdin",
+                    "description": "Write to or poll a running unified exec session.",
+                    "parameters": WRITE_STDIN_SCHEMA,
+                })
         elif ttype == "additional_tools":
             flat.extend(_unwrap_additional_tools(t.get("tools", [])))
-    return flat
+    unique: List[Dict[str, Any]] = []
+    for tool in flat:
+        name = tool.get("name")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        unique.append(tool)
+    return unique
 
 
 def _responses_tools_to_anthropic(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
