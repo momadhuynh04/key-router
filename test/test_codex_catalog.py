@@ -235,7 +235,7 @@ def test_uninstall_keeps_users_own_catalog(tmp_path):
     other_catalog.write_text('{"models": []}', encoding="utf-8")
     path.write_text(
         'model_provider = "key-router"\n'
-        f'model_catalog_json = "{other_catalog}"\n'
+        f'model_catalog_json = {json.dumps(str(other_catalog))}\n'
         '\n'
         '[model_providers.key-router]\n'
         'name = "key-router"\n'
