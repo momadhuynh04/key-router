@@ -5,13 +5,14 @@ from typing import Any, Dict
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-BUILTIN_KEYS = ("openrouter", "deepseek", "google")
+BUILTIN_KEYS = ("openrouter", "deepseek", "google", "commandcode")
 
 BUILTIN_BASE_URLS: Dict[str, str] = {
     "openrouter": "https://openrouter.ai/api",
     "deepseek_anthropic": "https://api.deepseek.com/anthropic",
     "deepseek_openai": "https://api.deepseek.com",
     "google": "https://generativelanguage.googleapis.com/v1beta",
+    "commandcode": "https://api.commandcode.ai/provider/v1",
 }
 
 
@@ -20,7 +21,7 @@ def _get_secrets_path() -> str:
 
 
 def _empty() -> Dict[str, Dict[str, str]]:
-    return {"keys": {}, "custom_keys": {}, "base_urls": {}, "tool_keys": {}, "web_search": {}}
+    return {"keys": {}, "custom_keys": {}, "base_urls": {}, "tool_keys": {}}
 
 
 def _read_raw() -> Dict[str, Any]:
@@ -199,25 +200,3 @@ def list_tool_keys() -> Dict[str, Dict[str, str]]:
         name: {"has_key": True, "preview": mask_secret(value)}
         for name, value in load_secrets()["tool_keys"].items()
     }
-
-
-def get_searxng_url() -> str:
-    return load_secrets()["web_search"].get("searxng_url", "")
-
-
-def set_searxng_url(value: str) -> None:
-    value = (value or "").strip().rstrip("/")
-    if not value:
-        raise ValueError("SearXNG URL is required")
-    data = load_secrets()
-    data["web_search"]["searxng_url"] = value
-    save_secrets(data)
-
-
-def delete_searxng_url() -> bool:
-    data = load_secrets()
-    if "searxng_url" not in data["web_search"]:
-        return False
-    del data["web_search"]["searxng_url"]
-    save_secrets(data)
-    return True

@@ -16,6 +16,13 @@ import subprocess
 import tomllib
 from typing import Any, Dict, List, Optional
 
+from config.codex_models import (
+    build_model_catalog,
+    get_codex_cache_path,
+    get_codex_catalog_path,
+    write_model_catalog,
+)
+
 KEY_ROUTER_PROVIDER_ID = "key-router"
 API_KEY_ENV = "KEY_ROUTER_API_KEY"
 API_KEY_VALUE = "key-router"  # proxy performs no auth — value is a placeholder
@@ -90,17 +97,87 @@ def _migrate_legacy_provider(data: Dict[str, Any]) -> bool:
     return migrated
 
 
+def _write_toml(path: str, data: Dict[str, Any]) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    content = _dump_toml(data)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content + "\n" if content else "")
+
+
+def _current_mappings() -> Dict[str, str]:
+    try:
+        from config.model_map import model_mapper
+
+        return dict(model_mapper.get_all())
+    except Exception:
+        return {}
+
+
+def _runtime_context_window() -> int:
+    try:
+        from config.runtime_settings import get_runtime
+
+        return int(get_runtime().get("codex_context_window") or 0)
+    except Exception:
+        return 0
+
+
+def _sync_catalog_file(
+    config_path: str,
+    model_slug: Optional[str],
+    context_window: Optional[int],
+    mappings: Optional[Dict[str, str]] = None,
+) -> bool:
+    window = (
+        _runtime_context_window()
+        if context_window is None
+        else int(context_window or 0)
+    )
+    catalog = build_model_catalog(
+        mappings if mappings is not None else _current_mappings(),
+        model_slug=model_slug,
+        context_window=window,
+        cache_path=get_codex_cache_path(config_path),
+    )
+    return write_model_catalog(get_codex_catalog_path(config_path), catalog)
+
+
+def sync_codex_model_catalog(
+    config_path: Optional[str] = None,
+    mappings: Optional[Dict[str, str]] = None,
+    context_window: Optional[int] = None,
+) -> bool:
+    """Refresh the generated model catalog and point config.toml at it."""
+    path = config_path or get_codex_config_path()
+    data = _read_toml(path)
+    changed = _sync_catalog_file(
+        path, data.get("model"), context_window, mappings
+    )
+    catalog_path = get_codex_catalog_path(path)
+    if data.get("model_catalog_json") != catalog_path:
+        data["model_catalog_json"] = catalog_path
+        _write_toml(path, data)
+        changed = True
+    return changed
+
+
 def setup_codex_config(
     config_path: Optional[str] = None,
     base_url: str = DEFAULT_BASE_URL,
+    context_window: Optional[int] = None,
 ) -> bool:
     """
     Merge key-router's provider entry into ~/.codex/config.toml.
 
-    Existing user settings are preserved — only `model_provider` and our
-    [model_providers.key-router] table are touched.
+    Existing user settings are preserved — only `model_provider`, our
+    [model_providers.key-router] table, `model_catalog_json` and (when configured)
+    `model_context_window` are touched. Codex decides auto-compaction from its own
+    config, so a mismatched window for the routed backend keeps it from compacting
+    in time. The generated catalog makes the routed model show up in Codex's picker.
 
-    Returns True if the file was written/updated, False when already up to date.
+    Returns True if a managed file was written/updated, False when already up to date.
     """
     path = config_path or get_codex_config_path()
 
@@ -132,12 +209,50 @@ def setup_codex_config(
 
     providers[KEY_ROUTER_PROVIDER_ID] = managed
 
-    if changed:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        content = _dump_toml(data)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content + "\n")
+    if context_window and int(context_window) > 0:
+        if data.get("model_context_window") != int(context_window):
+            data["model_context_window"] = int(context_window)
+            changed = True
 
+    catalog_changed = _sync_catalog_file(
+        path, data.get("model"), context_window
+    )
+    catalog_path = get_codex_catalog_path(path)
+    if data.get("model_catalog_json") != catalog_path:
+        data["model_catalog_json"] = catalog_path
+        changed = True
+
+    if changed:
+        _write_toml(path, data)
+
+    return changed or catalog_changed
+
+
+def sync_codex_context_window(
+    context_window: Optional[int],
+    config_path: Optional[str] = None,
+    clear: bool = False,
+) -> bool:
+    """Update only `model_context_window` in an existing Codex config."""
+    path = config_path or get_codex_config_path()
+    data = _read_toml(path)
+    changed = False
+    if context_window is not None and int(context_window) > 0:
+        if data.get("model_context_window") != int(context_window):
+            data["model_context_window"] = int(context_window)
+            changed = True
+    elif clear and "model_context_window" in data:
+        data.pop("model_context_window", None)
+        changed = True
+    if changed:
+        _write_toml(path, data)
+    if data.get("model_catalog_json") == get_codex_catalog_path(path):
+        if context_window is not None or clear:
+            _sync_catalog_file(
+                path,
+                data.get("model"),
+                context_window if context_window is not None else 0,
+            )
     return changed
 
 
@@ -177,11 +292,33 @@ def uninstall_codex_config(config_path: Optional[str] = None) -> bool:
     if data.get("model_provider") == KEY_ROUTER_PROVIDER_ID:
         data.pop("model_provider", None)
         changed = True
+    try:
+        from config.runtime_settings import get_runtime
+
+        managed_window = int(get_runtime().get("codex_context_window") or 0)
+    except Exception:
+        managed_window = 0
+    if managed_window > 0 and data.get("model_context_window") == managed_window:
+        data.pop("model_context_window", None)
+        changed = True
+    catalog_path = get_codex_catalog_path(path)
+    managed_catalog = data.get("model_catalog_json")
+    remove_catalog = False
+    if (
+        isinstance(managed_catalog, str)
+        and os.path.normcase(os.path.abspath(managed_catalog))
+        == os.path.normcase(os.path.abspath(catalog_path))
+    ):
+        data.pop("model_catalog_json", None)
+        remove_catalog = True
+        changed = True
     if changed:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        content = _dump_toml(data)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content + "\n" if content else "")
+        _write_toml(path, data)
+    if remove_catalog:
+        try:
+            os.remove(catalog_path)
+        except OSError:
+            pass
     return changed
 
 

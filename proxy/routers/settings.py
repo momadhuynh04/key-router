@@ -4,9 +4,15 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from config import notifications
 from config import secrets as secrets_store
 from config import runtime_settings, image_limits
-from config.codex_config import codex_configured, remove_codex_env_var, uninstall_codex_config
+from config.codex_config import (
+    codex_configured,
+    remove_codex_env_var,
+    sync_codex_context_window,
+    uninstall_codex_config,
+)
 from config.custom_providers import get_api_key_for_provider, load_custom_providers
 from proxy import websearch
 from proxy.server_helpers import claude_code_configured, uninstall_claude_code
@@ -17,6 +23,7 @@ BUILTIN_LABELS = {
     "openrouter": "OpenRouter",
     "deepseek": "DeepSeek",
     "google": "Google AI Studio",
+    "commandcode": "Command Code",
 }
 
 BASE_URL_LABELS = {
@@ -24,6 +31,7 @@ BASE_URL_LABELS = {
     "deepseek_anthropic": "DeepSeek (Anthropic)",
     "deepseek_openai": "DeepSeek (OpenAI)",
     "google": "Google AI Studio",
+    "commandcode": "Command Code",
 }
 
 
@@ -35,14 +43,11 @@ class BaseUrlValue(BaseModel):
     value: str
 
 
-class WebSearchValue(BaseModel):
-    value: str
-
-
 class RuntimeValue(BaseModel):
     stream_mode: str
     rate_limit_rpm: int
     rate_limit_max_wait_sec: int
+    codex_context_window: int = 0
 
 
 class ImageLimitValue(BaseModel):
@@ -52,6 +57,20 @@ class ImageLimitValue(BaseModel):
     placeholder: bool
     max_bytes: Optional[int] = None
     routes: Dict[str, Dict[str, Any]] = {}
+
+
+class NotificationValue(BaseModel):
+    enabled: bool = True
+    sound: str = "default"
+
+
+class NotificationTestValue(BaseModel):
+    sound: Optional[str] = None
+
+
+class SoundUpload(BaseModel):
+    filename: str
+    data_base64: str
 
 
 def _settings_dto() -> Dict[str, Any]:
@@ -93,8 +112,9 @@ def _settings_dto() -> Dict[str, Any]:
     return {
         "keys": keys,
         "base_urls": base_urls,
-        "web_search": {"searxng_url": secrets_store.get_searxng_url()},
+        "web_search": {"provider": "builtin"},
         "runtime": runtime_settings.get_runtime(),
+        "notifications": notifications.get_settings(),
         "image_limits": image_limits.get_limits(),
         "integrations": {
             "claude_code": {"configured": claude_code_configured()},
@@ -176,38 +196,68 @@ async def reset_base_url(name: str):
     return _settings_dto()
 
 
-@router.put("/api/settings/web-search")
-async def set_web_search(body: WebSearchValue):
-    value = body.value.strip()
-    if not re.match(r"^https?://\S+$", value):
-        raise HTTPException(status_code=400, detail="SearXNG URL must start with http:// or https://")
-    secrets_store.set_searxng_url(value)
-    return _settings_dto()
-
-
-@router.delete("/api/settings/web-search")
-async def reset_web_search():
-    secrets_store.delete_searxng_url()
-    return _settings_dto()
-
-
 @router.get("/api/settings/web-search/status")
 async def web_search_status():
-    """Probe the configured SearXNG instance so the dashboard can show it is live."""
+    """Run a real query through the built-in search backend."""
     return await websearch.probe()
 
 
 @router.put("/api/settings/runtime")
 async def set_runtime(body: RuntimeValue):
+    previous_window = int(runtime_settings.get_runtime().get("codex_context_window") or 0)
     try:
         runtime_settings.set_runtime({
             "stream_mode": body.stream_mode,
             "rate_limit_rpm": body.rate_limit_rpm,
             "rate_limit_max_wait_sec": body.rate_limit_max_wait_sec,
+            "codex_context_window": body.codex_context_window,
         })
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if codex_configured():
+        sync_codex_context_window(
+            body.codex_context_window if body.codex_context_window > 0 else None,
+            clear=(body.codex_context_window == 0 and previous_window > 0),
+        )
     return _settings_dto()
+
+
+@router.put("/api/settings/notifications")
+async def set_notifications(body: NotificationValue):
+    try:
+        notifications.set_settings(body.enabled, body.sound)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _settings_dto()
+
+
+@router.post("/api/settings/notifications/sound")
+async def upload_notification_sound(body: SoundUpload):
+    try:
+        sound_id = notifications.save_uploaded_sound(body.filename, body.data_base64)
+        current = notifications.get_settings()
+        notifications.set_settings(current["enabled"], sound_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _settings_dto()
+
+
+@router.delete("/api/settings/notifications/sound/{name}")
+async def delete_notification_sound(name: str):
+    try:
+        removed = notifications.delete_uploaded_sound(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Sound '{name}' not found")
+    return _settings_dto()
+
+
+@router.post("/api/settings/notifications/test")
+async def test_notification(body: NotificationTestValue | None = None):
+    sound = body.sound if body and body.sound else None
+    played = notifications.play(sound, force=True)
+    return {"played": played}
 
 
 @router.put("/api/settings/image-limits")

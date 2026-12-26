@@ -2,10 +2,11 @@ from config.model_map import model_mapper
 from config.custom_providers import load_custom_providers, get_api_key_for_provider
 from provider.openrouter.adapter import OpenRouterProvider, OpenRouterAnthropicProvider
 from provider.deepseekplatform.adapter import DeepSeekAnthropicProvider, DeepSeekOpenAIProvider
+from provider.commandcode.adapter import CommandCodeProvider
 from provider.base import BaseProvider
 
 
-BUILTIN_PROVIDER_NAMES = {"openrouter", "deepseekplatform", "googleaistudio"}
+BUILTIN_PROVIDER_NAMES = {"openrouter", "deepseekplatform", "googleaistudio", "commandcode"}
 
 
 class ProviderRouter:
@@ -64,6 +65,8 @@ class ProviderRouter:
         elif provider_name == "googleaistudio":
             from provider.googleaistudio.adapter import GoogleAIStudioProvider
             return GoogleAIStudioProvider(target_model=target_model)
+        elif provider_name == "commandcode":
+            return CommandCodeProvider(target_model=target_model)
 
         custom = self._custom_provider(provider_name, target_model)
         if custom is not None:
@@ -84,6 +87,8 @@ class ProviderRouter:
         elif provider_name == "googleaistudio":
             from provider.googleaistudio.adapter import GoogleAIStudioProvider
             return GoogleAIStudioProvider(target_model=target_model)
+        elif provider_name == "commandcode":
+            return CommandCodeProvider(target_model=target_model)
 
         custom = self._custom_provider(provider_name, target_model)
         if custom is not None:
@@ -104,6 +109,8 @@ class ProviderRouter:
         elif provider_name == "googleaistudio":
             from provider.googleaistudio.adapter import GoogleAIStudioProvider
             return GoogleAIStudioProvider(target_model=target_model)
+        elif provider_name == "commandcode":
+            return CommandCodeProvider(target_model=target_model)
 
         custom = self._custom_provider(provider_name, target_model)
         if custom is not None:

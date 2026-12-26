@@ -32,7 +32,12 @@ def test_set_merges_and_keeps_other_config(temp_config):
 def test_partial_update_keeps_previous_values(temp_config):
     runtime_settings.set_runtime({"stream_mode": "stream", "rate_limit_rpm": 10})
     saved = runtime_settings.set_runtime({"rate_limit_max_wait_sec": 30})
-    assert saved == {"stream_mode": "stream", "rate_limit_rpm": 10, "rate_limit_max_wait_sec": 30}
+    assert saved == {
+        "stream_mode": "stream",
+        "rate_limit_rpm": 10,
+        "rate_limit_max_wait_sec": 30,
+        "codex_context_window": 0,
+    }
 
 
 def test_invalid_values_rejected(temp_config):
@@ -46,6 +51,10 @@ def test_invalid_values_rejected(temp_config):
         runtime_settings.set_runtime({"rate_limit_max_wait_sec": 3601})
     with pytest.raises(ValueError):
         runtime_settings.set_runtime({"rate_limit_rpm": True})
+    with pytest.raises(ValueError):
+        runtime_settings.set_runtime({"codex_context_window": 500})
+    with pytest.raises(ValueError):
+        runtime_settings.set_runtime({"codex_context_window": 10_000_001})
 
 
 def test_corrupt_file_falls_back_to_defaults(temp_config):

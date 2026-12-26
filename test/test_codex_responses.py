@@ -239,8 +239,8 @@ def test_request_non_function_tools_skipped():
     assert result.tools is None
 
 
-def test_request_deduplicates_namespaced_tool_names():
-    """Gmail and Calendar namespaces both define `_get_profile`; upstreams reject duplicates."""
+def test_request_aliases_duplicate_namespaced_tool_names():
+    """Gmail and Calendar both define `_get_profile`; upstreams reject duplicates."""
     req = _build_request(tools=[
         {"type": "namespace", "name": "gmail", "tools": [
             {"type": "function", "name": "_get_profile", "parameters": {"type": "object", "properties": {}}},
@@ -252,7 +252,170 @@ def test_request_deduplicates_namespaced_tool_names():
     ])
     result = responses_to_anthropic(req)
     names = [tool["name"] for tool in result.tools or []]
-    assert names == ["_get_profile", "_list_calendars"]
+    assert names == ["_get_profile", "calendar___get_profile", "_list_calendars"]
+    assert result.tool_meta["calendar___get_profile"] == {
+        "name": "_get_profile",
+        "namespace": "calendar",
+        "custom": False,
+    }
+
+
+def test_request_namespaced_history_and_output_roundtrip():
+    req = _build_request(
+        tools=[
+            {"type": "namespace", "name": "gmail", "tools": [
+                {"type": "function", "name": "_get_profile", "parameters": {"type": "object", "properties": {}}},
+            ]},
+            {"type": "namespace", "name": "calendar", "tools": [
+                {"type": "function", "name": "_get_profile", "parameters": {"type": "object", "properties": {}}},
+            ]},
+        ],
+        input=[
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "function_call", "call_id": "c1", "name": "_get_profile",
+             "namespace": "calendar", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ],
+    )
+    result = responses_to_anthropic(req)
+    assert result.messages[1].content[0]["name"] == "calendar___get_profile"
+
+    resp = _anthropic_response([
+        {"type": "tool_use", "id": "toolu_c2", "name": "calendar___get_profile", "input": {}},
+    ], stop_reason="tool_use")
+    out = anthropic_response_to_responses_object(
+        resp, "gpt-5-codex", tool_schemas={"calendar___get_profile": {}},
+        tool_meta=result.tool_meta,
+    )
+    item = out["output"][0]
+    assert item["type"] == "function_call"
+    assert item["name"] == "_get_profile"
+    assert item["namespace"] == "calendar"
+
+
+def test_request_custom_tool_wrapper_and_output():
+    req = _build_request(
+        tools=[{"type": "custom", "name": "apply_patch", "description": "Patch files"}],
+        input=[
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "patch"}]},
+            {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch",
+             "input": "*** Begin Patch\n*** End Patch"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "done"},
+        ],
+    )
+    result = responses_to_anthropic(req)
+    tool = next(t for t in result.tools or [] if t["name"] == "apply_patch")
+    assert tool["input_schema"]["properties"]["input"]["type"] == "string"
+    assert tool["input_schema"]["required"] == ["input"]
+    assert result.messages[1].content[0]["input"] == {"input": "*** Begin Patch\n*** End Patch"}
+    assert result.messages[2].content[0]["content"] == "done"
+
+    resp = _anthropic_response([
+        {"type": "tool_use", "id": "toolu_c1", "name": "apply_patch",
+         "input": {"input": "*** Begin Patch\n*** End Patch"}},
+    ], stop_reason="tool_use")
+    out = anthropic_response_to_responses_object(
+        resp, "gpt-5-codex", tool_schemas={"apply_patch": {}},
+        tool_meta=result.tool_meta,
+    )
+    item = out["output"][0]
+    assert item["type"] == "custom_tool_call"
+    assert item["name"] == "apply_patch"
+    assert item["input"] == "*** Begin Patch\n*** End Patch"
+
+
+def test_request_custom_exec_roundtrip_stays_bare_exec_command():
+    """Codex code mode declares `custom exec`; the proxy routes it to `exec_command`.
+
+    Emitting the call back as `function_call` named `exec` (a custom tool) makes
+    Codex fail with "tool exec invoked with incompatible payload" and the model
+    sees `aborted` forever.
+    """
+    req = _build_request(
+        input=[
+            {"type": "additional_tools", "tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "custom", "name": "exec", "description": "Run JavaScript"},
+                ]},
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command",
+             "arguments": '{"cmd":"echo ok"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ],
+    )
+    result = responses_to_anthropic(req)
+    assert result.tool_meta["exec_command"] == {
+        "name": "exec_command",
+        "namespace": None,
+        "custom": False,
+    }
+    assert result.messages[1].content[0]["name"] == "exec_command"
+
+    resp = _anthropic_response([
+        {"type": "tool_use", "id": "toolu_c2", "name": "exec_command", "input": {"cmd": "echo hi"}},
+    ], stop_reason="tool_use")
+    out = anthropic_response_to_responses_object(
+        resp, "gpt-5-codex", tool_schemas={"exec_command": {}},
+        tool_meta=result.tool_meta,
+    )
+    item = out["output"][0]
+    assert item["type"] == "function_call"
+    assert item["name"] == "exec_command"
+    assert "namespace" not in item
+    assert json.loads(item["arguments"]) == {"cmd": "echo hi"}
+
+
+def test_request_tool_choice_none_drops_tools():
+    req = _build_request(
+        tools=[{"type": "function", "name": "t", "parameters": {"type": "object", "properties": {}}}],
+        tool_choice="none",
+    )
+    result = responses_to_anthropic(req)
+    assert result.tools is None
+    assert result.tool_choice is None
+
+
+def test_request_parameters_and_text_format():
+    req = _build_request(
+        temperature=0.2,
+        top_p=0.9,
+        parallel_tool_calls=False,
+        reasoning={"effort": "high"},
+        text={"format": {"type": "json_schema", "name": "out", "schema": {"type": "object"}, "strict": True}},
+    )
+    result = responses_to_anthropic(req)
+    assert result.temperature == 0.2
+    assert result.top_p == 0.9
+    assert result.parallel_tool_calls is False
+    assert result.reasoning_effort == "high"
+    assert result.response_format == {
+        "type": "json_schema",
+        "json_schema": {"name": "out", "schema": {"type": "object"}, "strict": True},
+    }
+
+
+def test_request_reasoning_joins_summaries():
+    req = _build_request(input=[
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "reasoning", "summary": [
+            {"type": "summary_text", "text": "a"},
+            {"type": "summary_text", "text": "b"},
+        ]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+    ])
+    result = responses_to_anthropic(req)
+    assert result.messages[1].content[0] == {"type": "thinking", "thinking": "a\nb"}
+
+
+def test_request_reasoning_content_fallback():
+    req = _build_request(input=[
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "raw"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "again"}]},
+    ])
+    result = responses_to_anthropic(req)
+    assert result.messages[1].content[0] == {"type": "thinking", "thinking": "raw"}
 
 
 def test_custom_exec_tool_gets_exec_command_schema():
@@ -372,9 +535,11 @@ async def _events_from(events):
     for ev in events:
         yield ev
 
-async def _collect(events):
+async def _collect(events, tool_meta=None):
     lines = []
-    async for line in anthropic_events_to_responses_stream(_events_from(events), "gpt-5-codex"):
+    async for line in anthropic_events_to_responses_stream(
+        _events_from(events), "gpt-5-codex", tool_meta=tool_meta
+    ):
         lines.append(line)
     parsed = []
     name = None
@@ -526,6 +691,199 @@ async def test_stream_function_call_event_lifecycle():
 
     completed = by_name["response.completed"][0]
     assert completed["response"]["output"][0]["type"] == "function_call"
+
+
+@pytest.mark.asyncio
+async def test_stream_custom_tool_call_lifecycle():
+    events = [
+        SSEEvent(event="message_start", data={
+            "type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 4}}
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_c1", "name": "apply_patch", "input": {}},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"input":"*** Begin Patch\\nok"}'},
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 2},
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(
+        events, tool_meta={"apply_patch": {"name": "apply_patch", "custom": True, "namespace": None}}
+    )
+    assert any(n == "response.custom_tool_call_input.delta" for n, _ in parsed)
+    done = [p["item"] for n, p in parsed if n == "response.output_item.done"][0]
+    assert done["type"] == "custom_tool_call"
+    assert done["input"] == "*** Begin Patch\nok"
+    completed = dict([(n, p) for n, p in parsed])["response.completed"]
+    assert completed["response"]["output"][0]["type"] == "custom_tool_call"
+
+
+@pytest.mark.asyncio
+async def test_stream_custom_exec_emits_bare_exec_command():
+    events = [
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_c1", "name": "exec_command", "input": {}},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"cmd":"echo ok"}'},
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 2},
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(
+        events, tool_meta={"exec_command": {"name": "exec_command", "namespace": None, "custom": False}}
+    )
+    done = [p["item"] for n, p in parsed if n == "response.output_item.done"][0]
+    assert done["type"] == "function_call"
+    assert done["name"] == "exec_command"
+    assert "namespace" not in done
+    assert json.loads(done["arguments"]) == {"cmd": "echo ok"}
+
+
+@pytest.mark.asyncio
+async def test_stream_truncated_function_call_arguments_stay_valid_json():
+    events = [
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_c1", "name": "exec_command", "input": {}},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"cmd":"echo'},
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 2},
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(events)
+    done = [p["item"] for n, p in parsed if n == "response.output_item.done"][0]
+    assert json.loads(done["arguments"]) == {}
+    assert parsed[-1][0] == "response.incomplete"
+
+
+@pytest.mark.asyncio
+async def test_stream_truncated_ends_with_response_incomplete():
+    events = [
+        SSEEvent(event="message_start", data={
+            "type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 5}}
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "cut"},
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 3},
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(events)
+    assert parsed[-1][0] == "response.incomplete"
+    assert parsed[-1][1]["response"]["status"] == "incomplete"
+    assert parsed[-1][1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert not any(n == "response.completed" for n, _ in parsed)
+
+
+def test_clean_thinking_tags():
+    from proxy.responses_ingress import _clean_thinking_text, _clean_thinking_delta
+
+    assert _clean_thinking_text("<think>inner</think> visible") == "visible"
+    assert _clean_thinking_delta("before</think>after") == "after"
+
+
+@pytest.mark.asyncio
+async def test_stream_ignores_unknown_block_and_orphan_delta():
+    events = [
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "redacted_thinking"},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "orphan"},
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 1,
+            "content_block": {"type": "text", "text": ""},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 1,
+            "delta": {"type": "text_delta", "text": "ok"},
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 1}),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(events)
+    added = [p for n, p in parsed if n == "response.output_item.added"]
+    assert len(added) == 1
+    assert added[0]["output_index"] == 0
+    deltas = [p["delta"] for n, p in parsed if n == "response.output_text.delta"]
+    assert deltas == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_prefers_message_delta_input_tokens():
+    events = [
+        SSEEvent(event="message_start", data={
+            "type": "message_start",
+            "message": {"id": "m", "usage": {"input_tokens": 90}}
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "ok"}
+        }),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {
+                "output_tokens": 3,
+                "input_tokens": 120,
+                "cache_read_input_tokens": 10,
+                "reasoning_tokens": 4,
+            },
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+
+    _, parsed = await _collect(events)
+    completed = dict([(n, p) for n, p in parsed])["response.completed"]
+    usage = completed["response"]["usage"]
+    assert usage["input_tokens"] == 120
+    assert usage["output_tokens"] == 3
+    assert usage["total_tokens"] == 123
+    assert usage["input_tokens_details"]["cached_tokens"] == 10
+    assert usage["output_tokens_details"]["reasoning_tokens"] == 4
 
 
 # ----------------------------------------

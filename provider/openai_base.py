@@ -6,6 +6,8 @@ from provider.base import BaseProvider
 from models.anthropic import AnthropicRequest, AnthropicResponse, AnthropicUsage
 from models.events import SSEEvent
 from proxy.image_utils import anthropic_block_to_image_url
+from proxy.errors import is_context_length_error as _is_context_length_error
+from proxy.token_estimate import estimate_openai_tokens
 import uuid
 
 
@@ -101,50 +103,6 @@ def _anthropic_content_to_openai(role: str, content: Any) -> List[Dict[str, Any]
 
 
 NO_TOOL_RESULT = "[no result: the tool call did not complete]"
-
-_CONTEXT_ERROR_MARKERS = (
-    "context_length_exceeded",
-    "maximum context length",
-    "exceeds the model's maximum context",
-    "context length exceeded",
-)
-
-
-def _is_context_length_error(text: str) -> bool:
-    lowered = (text or "").lower()
-    return any(marker in lowered for marker in _CONTEXT_ERROR_MARKERS)
-
-
-def _drop_old_images(body: Dict[str, Any], keep: int = 1) -> bool:
-    """Replace all but the newest `keep` image parts with a text placeholder.
-
-    Some providers tokenize a base64 data URL as plain text, so a few screenshots can
-    blow a 1M-token context even though the images are only a couple of MB. Keeping
-    the newest image (the one the model is looking at) is enough to answer.
-    """
-    images: List[tuple[List[Any], int]] = []
-    for message in body.get("messages", []) or []:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for index, part in enumerate(content):
-            if isinstance(part, dict) and part.get("type") == "image_url":
-                images.append((content, index))
-    if len(images) <= keep:
-        return False
-    for content, index in images[:-keep]:
-        content[index] = {"type": "text", "text": "[earlier image omitted: conversation context limit]"}
-    return True
-
-
-def _truncate_history(body: Dict[str, Any], keep_last: int = 8) -> bool:
-    """Fallback when there is no image to drop: keep system messages and the tail."""
-    messages = body.get("messages", []) or []
-    if len(messages) <= keep_last:
-        return False
-    system = [message for message in messages if message.get("role") == "system"]
-    body["messages"] = system + messages[-keep_last:]
-    return True
 
 
 def _repair_tool_call_pairing(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -321,6 +279,10 @@ class OpenAIBaseProvider(BaseProvider):
             "messages": messages,
             "stream": anthropic_request.stream,
         }
+        if body.get("stream"):
+            # Ask for the final usage chunk; without it streaming turns report 0 tokens
+            # and clients never learn how full the context is (they skip auto-compact).
+            body["stream_options"] = {"include_usage": True}
 
         is_nemotron = "nemotron" in self.target_model.lower()
         if is_nemotron:
@@ -345,12 +307,18 @@ class OpenAIBaseProvider(BaseProvider):
             body["top_p"] = anthropic_request.top_p
         if anthropic_request.stop_sequences:
             body["stop"] = anthropic_request.stop_sequences
+        response_format = getattr(anthropic_request, "response_format", None)
+        if response_format:
+            body["response_format"] = response_format
 
         if not is_nemotron and "deepseek" in self.target_model.lower():
             body["thinking"] = {"type": "disabled"}
             body.pop("reasoning_effort", None)
         elif not is_nemotron:
-            if anthropic_request.thinking and anthropic_request.thinking.type == "enabled":
+            effort = getattr(anthropic_request, "reasoning_effort", None)
+            if effort:
+                body["reasoning_effort"] = effort
+            elif anthropic_request.thinking and anthropic_request.thinking.type == "enabled":
                 budget = anthropic_request.thinking.budget_tokens or 4000
                 if budget > 16000:
                     body["reasoning_effort"] = "xhigh"
@@ -373,7 +341,8 @@ class OpenAIBaseProvider(BaseProvider):
                     body["tool_choice"] = "auto"
                 elif t == "tool" and tc.get("name"):
                     body["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
-            body["parallel_tool_calls"] = True
+            parallel = getattr(anthropic_request, "parallel_tool_calls", None)
+            body["parallel_tool_calls"] = bool(parallel) if parallel is not None else True
 
         # thinking mode OFF — không inject reasoning_content nữa
 
@@ -449,10 +418,20 @@ class OpenAIBaseProvider(BaseProvider):
         if finish_reason == "max_tokens":
             log_warn(f"[⚠️] Upstream truncated (finish_reason=length → max_tokens) model={self.target_model}")
 
-        provider_usage = provider_response.get("usage", {})
+        provider_usage = provider_response.get("usage", {}) or {}
+        prompt_details = provider_usage.get("prompt_tokens_details") or {}
+        completion_details = provider_usage.get("completion_tokens_details") or {}
         usage = AnthropicUsage(
             input_tokens=provider_usage.get("prompt_tokens", 0),
-            output_tokens=provider_usage.get("completion_tokens", 0)
+            output_tokens=provider_usage.get("completion_tokens", 0),
+            cache_read_input_tokens=(
+                prompt_details.get("cached_tokens", 0) if isinstance(prompt_details, dict) else 0
+            ) or 0,
+            reasoning_tokens=(
+                completion_details.get("reasoning_tokens", 0)
+                if isinstance(completion_details, dict)
+                else 0
+            ) or 0,
         )
 
         return AnthropicResponse(
@@ -476,17 +455,6 @@ class OpenAIBaseProvider(BaseProvider):
                 headers=self._get_headers(),
                 json=request_body,
             )
-            if resp.status_code == 400 and _is_context_length_error(resp.text):
-                if _drop_old_images(request_body) or _truncate_history(request_body):
-                    log_warn(
-                        f"[⚠️] Context length exceeded — retrying without older images/history "
-                        f"model={self.target_model}"
-                    )
-                    resp = await client.post(
-                        f"{self.base_url}/chat/completions",
-                        headers=self._get_headers(),
-                        json=request_body,
-                    )
             if resp.status_code != 200 and "deepseek" in self.target_model.lower():
                 import pathlib
                 try:
@@ -501,19 +469,22 @@ class OpenAIBaseProvider(BaseProvider):
                 raise RuntimeError(f"Upstream error: {message}")
             return await self.translate_response(payload)
 
-    async def stream(self, request_body: Dict[str, Any]) -> AsyncIterator[SSEEvent]:
-        request_body["stream"] = True
-        msg_id = f"msg_{uuid.uuid4().hex}"
-
-        yield SSEEvent(event="message_start", data={
+    def _message_start_event(self, msg_id: str, estimated_input_tokens: int) -> SSEEvent:
+        return SSEEvent(event="message_start", data={
             "type": "message_start",
             "message": {
                 "id": msg_id, "type": "message", "role": "assistant",
                 "content": [], "model": self.target_model,
                 "stop_reason": None, "stop_sequence": None,
-                "usage": {"input_tokens": 0, "output_tokens": 0}
+                "usage": {"input_tokens": estimated_input_tokens, "output_tokens": 0}
             }
         })
+
+    async def stream(self, request_body: Dict[str, Any]) -> AsyncIterator[SSEEvent]:
+        request_body["stream"] = True
+        request_body.setdefault("stream_options", {"include_usage": True})
+        msg_id = f"msg_{uuid.uuid4().hex}"
+        estimated_input_tokens = estimate_openai_tokens(request_body)
 
         text_block_open = False
         thinking_block_open = False
@@ -525,6 +496,8 @@ class OpenAIBaseProvider(BaseProvider):
         upstream_usage: dict[str, Any] = {}
         upstream_error: str | None = None
         seen_data = False
+        started = False
+        output_chars = 0
 
         if "deepseek" in self.target_model.lower() and "v4" in self.target_model.lower():
             import pathlib
@@ -543,13 +516,9 @@ class OpenAIBaseProvider(BaseProvider):
             try:
                 if response.status_code != 200:
                     err = (await response.aread()).decode()[:5000] if hasattr(response, 'aread') else ""
-                    if _is_context_length_error(err) and (
-                        _drop_old_images(request_body) or _truncate_history(request_body)
-                    ):
-                        log_warn(
-                            f"[⚠️] Context length exceeded — retrying without older images/history "
-                            f"model={self.target_model}"
-                        )
+                    if "stream_options" in err.lower() and "stream_options" in request_body:
+                        # Some gateways reject unknown request fields; retry without it.
+                        request_body.pop("stream_options", None)
                         await stream_cm.__aexit__(None, None, None)
                         stream_cm = client.stream(
                             "POST",
@@ -569,6 +538,8 @@ class OpenAIBaseProvider(BaseProvider):
                             except Exception:
                                 pass
                         response.raise_for_status()
+                # `message_start` is yielded only once real content (or a clean end) is
+                # seen, so an immediate error chunk can be recovered before any event.
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data: "):
                         continue
@@ -620,6 +591,9 @@ class OpenAIBaseProvider(BaseProvider):
                         if not reasoning_delta.strip():
                             reasoning_delta = ""
                     if reasoning_delta and reasoning_delta.strip():
+                        if not started:
+                            yield self._message_start_event(msg_id, estimated_input_tokens)
+                            started = True
                         if not thinking_block_open:
                             yield SSEEvent(event="content_block_start", data={
                                 "type": "content_block_start", "index": block_index,
@@ -633,6 +607,7 @@ class OpenAIBaseProvider(BaseProvider):
                             "delta": {"type": "thinking_delta", "thinking": reasoning_delta}
                         })
                         reasoning_buffer += reasoning_delta
+                        output_chars += len(reasoning_delta)
 
                     text_delta = delta.get("content")
                     if isinstance(text_delta, list):
@@ -644,6 +619,9 @@ class OpenAIBaseProvider(BaseProvider):
                             text_delta = tail
                         text_delta = _re2.sub(r"<think>.*?</think>", "", text_delta, flags=_re2.DOTALL | _re2.IGNORECASE)
                     if text_delta:
+                        if not started:
+                            yield self._message_start_event(msg_id, estimated_input_tokens)
+                            started = True
                         if not text_block_open:
                             yield SSEEvent(event="content_block_start", data={
                                 "type": "content_block_start", "index": block_index,
@@ -654,11 +632,15 @@ class OpenAIBaseProvider(BaseProvider):
                             "type": "content_block_delta", "index": block_index,
                             "delta": {"type": "text_delta", "text": text_delta}
                         })
+                        output_chars += len(text_delta)
 
                     for tc_chunk in delta.get("tool_calls", []):
                         tc_index = tc_chunk.get("index", 0)
 
                         if tc_index not in tool_blocks:
+                            if not started:
+                                yield self._message_start_event(msg_id, estimated_input_tokens)
+                                started = True
                             if text_block_open:
                                 yield SSEEvent(event="content_block_stop", data={
                                     "type": "content_block_stop", "index": block_index
@@ -690,6 +672,7 @@ class OpenAIBaseProvider(BaseProvider):
                                 "index": block_index + tc_index,
                                 "delta": {"type": "input_json_delta", "partial_json": args_delta}
                             })
+                            output_chars += len(args_delta)
 
                     if chunk.get("usage"):
                         upstream_usage = chunk.get("usage", {})
@@ -703,6 +686,10 @@ class OpenAIBaseProvider(BaseProvider):
 
         if not seen_data or upstream_finish is None:
             log_warn(f"[⚠️] Upstream stream ended without finish_reason (seen_data={seen_data}) model={self.target_model} — will surface as incomplete")
+
+        if not started:
+            yield self._message_start_event(msg_id, estimated_input_tokens)
+            started = True
 
         if text_block_open:
             yield SSEEvent(event="content_block_stop", data={
@@ -725,10 +712,25 @@ class OpenAIBaseProvider(BaseProvider):
             mapped = "tool_use" if tool_blocks else "end_turn"
         if mapped == "max_tokens":
             log_warn(f"[⚠️] Upstream truncated mid-stream (finish_reason={upstream_finish} → max_tokens) model={self.target_model}")
-        out_tokens = upstream_usage.get("completion_tokens", 0) if upstream_usage else 0
+        out_tokens = int(upstream_usage.get("completion_tokens", 0) or 0) if upstream_usage else 0
+        if not out_tokens and output_chars:
+            out_tokens = max(1, output_chars // 4)
+        in_tokens = int(upstream_usage.get("prompt_tokens", 0) or 0) if upstream_usage else 0
+        if not in_tokens:
+            in_tokens = estimated_input_tokens
+        usage_delta: dict[str, Any] = {
+            "output_tokens": out_tokens,
+            "input_tokens": in_tokens,
+        }
+        prompt_details = upstream_usage.get("prompt_tokens_details") if isinstance(upstream_usage, dict) else None
+        if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens"):
+            usage_delta["cache_read_input_tokens"] = int(prompt_details["cached_tokens"])
+        completion_details = upstream_usage.get("completion_tokens_details") if isinstance(upstream_usage, dict) else None
+        if isinstance(completion_details, dict) and completion_details.get("reasoning_tokens"):
+            usage_delta["reasoning_tokens"] = int(completion_details["reasoning_tokens"])
         yield SSEEvent(event="message_delta", data={
             "type": "message_delta",
             "delta": {"stop_reason": mapped, "stop_sequence": None},
-            "usage": {"output_tokens": out_tokens}
+            "usage": usage_delta
         })
         yield SSEEvent(event="message_stop", data={"type": "message_stop"})

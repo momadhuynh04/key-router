@@ -5,10 +5,70 @@ All notable changes to **key-router**. The format follows [Keep a Changelog](htt
 The version shown in the dashboard is `APP_VERSION` in `webui/src/App.tsx`; bump it together with the
 matching section here. Releases before 0.1.32 are tracked in git history (`git log --oneline`).
 
-## [Unreleased]
+## [0.1.35] — 2026-12-26
 
 ### Added
 
+- **Built-in Command Code provider** (`commandcode`, part of #16) — `CommandCodeProvider`
+  inherits `OpenAIBaseProvider`, uses `https://api.commandcode.ai/provider/v1` as its default base
+  URL (overridable in Settings) and owns `secrets.json::keys.commandcode` so it no longer has to
+  be a hand-made custom provider. Direct addressing keeps slashes in the model id
+  (`commandcode/deepseek/deepseek-v4.1-flash`); `/api/available-models` fetches the live `/models`
+  list (119 models at time of writing) with a fallback list. On startup, an existing custom
+  provider pointing at the same base URL is migrated: its key moves to the built-in slot, routes
+  are repointed to `commandcode/...`, and the duplicate custom entry/key is removed.
+- **Agent finish sound notifications** — the proxy plays a loud default chime when a Codex
+  (`/v1/responses`), Claude Code (`/v1/messages`) or OpenAI chat turn finishes with a final reply
+  (no tool call, not truncated, not a compaction request; debounced so retries do not stack).
+  Configured in **Settings → Notifications** (`config.json::notifications`: `enabled`, `sound`):
+  the default WAV is generated on first use, and custom wav/mp3/ogg/flac files (max 2 MiB) can be
+  uploaded, selected, previewed with **Play test** and deleted. Playback uses
+  paplay/pw-play/aplay/ffplay/mpv on Linux, afplay on macOS, winsound/ffplay on Windows.
+- **Codex model passthrough** — Codex now shows the actual routed model instead of its bundled
+  GPT default. key-router generates `~/.codex/key-router-models.json` from
+  `config.json::model_mappings` and points `~/.codex/config.toml::model_catalog_json` at it, so a
+  route like `codex -> commandcode/deepseek/deepseek-v4.1-flash` appears in the Codex model
+  picker/status as `deepseek-v4.1-flash (kr-commandcode)`. Entries clone tool/shell metadata and
+  instructions from `~/.codex/models_cache.json` (with a built-in fallback) so code mode,
+  `exec_command`/`apply_patch`, context window and instructions keep working; distinct routes
+  are listed, a configured Codex `model` slug is preserved, and the catalog is refreshed on Codex
+  setup, route save, context-window save and proxy startup. Uninstall removes only key-router's
+  `model_catalog_json` and catalog file. (Codex ignores `response.model`, and a mismatched
+  `openai-model` header makes it emit a false "high-risk cyber activity" warning — the catalog is
+  the real contract.)
+- **Claude Code model label** — Claude Code now shows the routed model too (e.g.
+  `deepseek-v4.1-flash (kr-commandcode)` instead of `Fable 5.1`). key-router writes a managed
+  `modelPicker` row plus `ANTHROPIC_MODEL=kr-claude` into `~/.claude/settings.json`; prefixed
+  aliases still resolve through the matched key-router route. `behavesAs` maps the user's selected
+  family (`claude-fable-5-1`, `claude-sonnet-4-6`, `claude-opus-4-8`, `claude-haiku-4-5`) so
+  Claude Code keeps its prompt profile and context defaults without an "unrecognized model"
+  warning. Existing `model`, permissions, `modelSettings` and user picker rows are preserved; the
+  label refreshes on setup, route save and proxy startup; uninstall removes only the managed row
+  and env entry (keeping a user's own `ANTHROPIC_MODEL` value).
+- **Codex context window setting** — Codex decides auto-compaction from its own
+  `model_context_window`, not from the proxy, while the routed backend (`codex` → any custom
+  provider model) can have a very different window. **Settings → Runtime → Codex context window**
+  (stored as `runtime.codex_context_window`, 0 = unset) is written to `~/.codex/config.toml` as
+  `model_context_window` on Codex setup and when the setting is saved; uninstall removes it only
+  when it still matches the value key-router wrote.
+- **Streaming usage accounting** — OpenAI-compatible and Gemini streams now send
+  `stream_options.include_usage` (with a retry without the field for gateways that reject it) and
+  report `input_tokens`, `cache_read_input_tokens` and `reasoning_tokens` in `message_delta`; when
+  an upstream omits usage, a dependency-free token estimate is reported instead of 0. Responses
+  `response.completed.usage` now carries real input/cached/reasoning counts so Codex (and Claude
+  Code via `message_start`) actually knows how full the context is.
+- **Router-level context recovery for every provider** — `proxy/context_shrink.py` shrinks the
+  internal `AnthropicRequest` safely (old images → huge `tool_result` text → oldest turn groups,
+  preserving `tool_use`/`tool_result` pairing) and `proxy/context_recovery.py` retries
+  non-streaming and pre-first-event streaming calls with it. Works for OpenAI-compatible,
+  Anthropic-native and Gemini adapters in both `stream` and `retry` modes.
+- **Codex Responses contract coverage** — freeform `custom` tools (e.g. `apply_patch`) get a
+  string-input wrapper schema and round-trip as `custom_tool_call`/`custom_tool_call_output`;
+  namespaces are preserved (duplicate bare names get a deterministic alias mapped back on output);
+  `temperature`, `top_p`, `parallel_tool_calls`, `reasoning.effort` and `text.format` pass through;
+  `tool_choice: "none"` actually withholds tools; all reasoning summary entries (and
+  `content[].reasoning_text`) are replayed; truncated streams end with `response.incomplete`; and
+  Anthropic-native requests default `max_tokens` and strip proxy-only fields.
 - **Image byte budget** — image pruning was count-only (`max_images`), so a session with ~70
   screenshots (~33 MB) stayed under the 100-image cap but still exceeded the upstream's 32 MB
   body limit. `config.json::image_limits::max_bytes` (default **28 MB**) now caps the total image
@@ -21,6 +81,51 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ### Fixed
 
+- **Notification sound after every model call** — the finish chime now fires only for a real
+  agent request (`turn_detection.should_notify`: at least one non-web tool, not a compaction, not
+  a Claude Code side query) whose response ends without a tool call. Claude Code's auto-mode
+  classifier and WebSearch side queries, title helpers and Codex compaction requests no longer
+  trigger it. Responses tool-item detection also covers every `*_call` item.
+- **Web search redesigned without SearXNG** — the built-in backend uses Bing RSS with a Bing HTML
+  fallback (no API key, no container, no URL to configure). The function tool is now `web_search`
+  (`web_search_xng`/`websearch`/`WebSearch` remain aliases) and works in both stream modes:
+  `websearch.stream_with_search` suppresses only the search tool blocks and re-calls the provider
+  inside the same client stream, so normal turns still stream token-by-token. Claude Code's built-in
+  `WebSearch` side query (`web_search_20250305`) is answered directly with synthetic
+  `server_tool_use` + `web_search_tool_result` blocks (with domain filtering), so it no longer
+  returns empty `No links found` results. Settings → Web search now just shows status/probe and
+  the old SearXNG URL setting/endpoints were removed.
+- **Documentation split** — `README.md` is now a concise English installation/feature guide with
+  all screenshots removed; the architecture declaration, module map, request flows and storage
+  files live in `ARCHITECTURE.md` (linked from README and AGENTS). CHANGELOG and test counts
+  updated for 0.1.35.
+- **Codex `context_length_exceeded` loop / screenshot error** — three root causes fixed:
+  streaming `usage.input_tokens` was always `0` so Codex never auto-compacted; every error was
+  rewritten to `code: "api_error"`/`null`, hiding `context_length_exceeded` from Codex's
+  `ContextWindowExceeded` branch (it retried the same oversized request blindly); and context
+  recovery was a single-shot OpenAI-compat-only image/history drop that could break tool-pairing.
+  The proxy now preserves error classification (`response.failed` / HTTP 400 with
+  `code: "context_length_exceeded"`, `type: "invalid_request_error"`, `param: "input"` for
+  Responses), recognises OpenAI/Anthropic/Gemini context wording, delays `message_start` until
+  upstream status/first chunk is known (so stream recovery can run before any event), and maps
+  in-stream error events to the same Codex error shape.
+- **Codex `exec` tool calls returning `aborted`** — Codex code mode declares a freeform
+  `custom exec` tool. Mapping the call back to a `function_call` named `exec` made Codex reject
+  it with `tool exec invoked with incompatible payload`; with no tool output recorded, history
+  normalization filled in Codex's synthetic `aborted` placeholder and the model retried forever.
+  The proxy now replies with a `function_call` named the bare `exec_command` (no namespace) for
+  this special case, while other `custom` tools (e.g. `apply_patch`) use `custom_tool_call`.
+  Truncated function-call arguments are also normalized to valid JSON (`{}`) so a cut-off call
+  cannot poison later turns.
+- **Codex errors losing their code/type** — Responses/OpenAI chat errors now preserve the
+  upstream `code`/`type`/`param` when the body carries them instead of wrapping everything in a
+  generic `api_error` string; `response.failed` events include a full response object and
+  `sequence_number`.
+- **Thinking tags not stripped** — `_clean_thinking_text` / `_clean_thinking_delta` used
+  malformed `<think>` patterns (`" thinking.*?"` / `" response"`), leaking tags into reasoning
+  summaries; fixed and applied to streamed text deltas. Streaming also ignores unsupported
+  content-block types without consuming an `output_index`, and drops orphan deltas that arrive
+  before a `content_block_start`.
 - **`400 Reasoning is mandatory…` on OpenRouter models that cannot disable reasoning** —
   models such as `meta/muse-ember-1.1:free`, `minimax/minimax-m2.5` and Claude on OpenRouter
   report `reasoning.mandatory = true`. Claude Code sends `thinking: {type: "disabled"}` on its
@@ -78,6 +183,32 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ### Configuration
 
+`config.json::notifications` controls the finish chime (`true` by default):
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "sound": "default"
+  }
+}
+```
+
+Custom sounds are stored in `.key-router/notifications/` (gitignored).
+
+`config.json::runtime` adds `codex_context_window` (0 = leave Codex's own value alone):
+
+```json
+{
+  "runtime": {
+    "stream_mode": "retry",
+    "rate_limit_rpm": 0,
+    "rate_limit_max_wait_sec": 120,
+    "codex_context_window": 0
+  }
+}
+```
+
 `config.json::image_limits` now accepts `max_bytes` (bytes of image payload per request,
 default `28000000`, per-route override supported):
 
@@ -97,9 +228,9 @@ default `28000000`, per-route override supported):
 ### Tested with
 
 - Arch Linux, Python **3.14.6**
-- Claude Code **2.1.322**
-- Codex **0.177.0-alpha.2.1** (VS Code extension) and **0.149.0** (CLI)
-- `python -m pytest` — **522 passed**
+- Claude Code **2.1.319** (CLI) and **2.1.358** (VS Code extension)
+- Codex **0.180.0-alpha.5.1** (VS Code extension) and **0.149.0** (CLI)
+- `python -m pytest` — **601 passed**
 - `webui`: `npm run build` + `npm run lint` (0 warnings, 0 errors)
 
 ## [0.1.34] — 2026-12-08

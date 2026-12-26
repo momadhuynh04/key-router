@@ -487,7 +487,7 @@ def _web_search_checks(run: TestRun) -> List[Dict[str, Any]]:
     if not websearch.configured():
         checks.append(_check(
             "web_search", "Web search results", "skip",
-            "SearXNG is not configured (Settings → Web search)",
+            "Built-in web search is not available",
         ))
     elif "not configured" in answer.lower():
         checks.append(_check(
@@ -703,7 +703,12 @@ def start_run(
             }
         if cli == "codex":
             from config.codex_config import setup_codex_config
-            setup_codex_config(base_url=f"{cfg.key_router_url.rstrip('/')}/v1")
+            from config.runtime_settings import get_runtime
+
+            setup_codex_config(
+                base_url=f"{cfg.key_router_url.rstrip('/')}/v1",
+                context_window=get_runtime()["codex_context_window"],
+            )
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise

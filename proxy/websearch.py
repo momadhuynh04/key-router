@@ -1,53 +1,55 @@
 """Keyword web search executed inside key-router.
 
-There is no search-API key and no paid provider: the query goes to a SearXNG
-instance you run yourself (configured in the dashboard, stored in `secrets.json`)
-and the model decides when to search through a normal `web_search_xng` function tool
-that this proxy intercepts. The client never sees the tool call — it only gets
-the finished answer.
+There is no search-API key and no self-hosted instance to maintain: the query goes
+to the built-in Bing RSS endpoint, with Bing's HTML results as a fallback. The
+model decides when to search through a normal ``web_search`` function tool that
+this proxy intercepts. The client never sees the tool call — it only gets the
+finished answer.
 
 Flow (both ingresses):
 
-    model emits tool_use(web_search_xng, {"query": ...})
+    model emits tool_use(web_search, {"query": ...})
       → proxy runs the search, appends a tool_result to the request
       → proxy re-calls the provider and returns only the final answer
+
+Claude Code's own ``WebSearch`` tool runs a small side query against the model
+with the hosted ``web_search_20250305`` tool; that request is answered directly
+from the same backend with the ``server_tool_use`` / ``web_search_tool_result``
+blocks Claude Code expects, so it works without another model round-trip.
 
 A request may search at most MAX_SEARCHES_PER_REQUEST times; after that the tool
 is withdrawn and the model must answer with the context it already has.
 """
 
+import base64
+import html
 import json
 import re
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
-from config import secrets as secrets_store
 from config.logging import log_warn, logger
-from models.anthropic import AnthropicRequest, AnthropicResponse, Message
+from models.anthropic import AnthropicRequest, AnthropicResponse, AnthropicUsage, Message
 from models.events import SSEEvent
 
-# The name the model sees. It says SearXNG on purpose: the proxy serves it with
-# its own instance, and a distinct name cannot collide with a client's hosted
-# `web_search` tool or with a function tool the client declares itself.
-SEARCH_TOOL_NAME = "web_search_xng"
-# Names intercepted from a model that calls search some other way. Claude Code's
-# own WebSearch tool is gated by its permission layer, so a model that calls that
-# name would just get denied; `web_search` stays an alias for older prompts.
-SEARCH_TOOL_NAMES = {SEARCH_TOOL_NAME, "web_search", "websearch"}
+SEARCH_TOOL_NAME = "web_search"
+SEARCH_TOOL_NAMES = {SEARCH_TOOL_NAME, "web_search_xng", "websearch"}
 MAX_SEARCHES_PER_REQUEST = 3
 MAX_RESULTS = 5
 MAX_CACHE_ENTRIES = 128
 CACHE_TTL_SECONDS = 600
 
-NOT_CONFIGURED = (
-    "Web search is not configured on this server. Tell the user to open the "
-    "dashboard Settings → Web search and point it at a SearXNG instance; answer "
-    "from your own knowledge for now and say the search was unavailable."
-)
+BING_SEARCH_URL = "https://www.bing.com/search"
+BACKENDS = ("bing_rss", "bing_html")
+
+CLAUDE_SIDE_QUERY_SYSTEM = "You run a web search for another Claude model"
+CLAUDE_SIDE_QUERY_USER_PREFIX = "Perform a web search for the query:"
 
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -58,18 +60,17 @@ _cache: Dict[str, Tuple[float, List[Dict[str, str]]]] = {}
 
 
 def configured() -> bool:
-    """True when a SearXNG URL is saved (dashboard Settings → Web search)."""
-    return bool(secrets_store.get_searxng_url())
+    """The built-in search backend is always available."""
+    return True
 
 
 def search_tool_definition() -> Dict[str, Any]:
     return {
         "name": SEARCH_TOOL_NAME,
         "description": (
-            "Search the web through the proxy's own SearXNG instance for current "
-            "information. Use it when the answer depends on recent events, versions, "
-            "prices or documentation you are not sure about. Returns the top results "
-            "with title, URL and snippet."
+            "Search the web for current information. Use it when the answer depends "
+            "on recent events, versions, prices or documentation you are not sure "
+            "about. Returns the top results with title, URL and snippet."
         ),
         "input_schema": {
             "type": "object",
@@ -82,18 +83,12 @@ def search_tool_definition() -> Dict[str, Any]:
 
 
 def is_hosted_search(tool: Dict[str, Any]) -> bool:
-    """True for a client-declared hosted search tool (Codex `web_search`,
-    Anthropic `web_search_20250305`) — it is not a function tool we can forward."""
+    """True for a client-declared hosted search tool (Codex ``web_search``,
+    Anthropic ``web_search_20250305``) — it is not a function tool we can forward."""
     return str(tool.get("type", "")).startswith("web_search")
 
 
 def _is_citable_url(url: str) -> bool:
-    """True for an absolute http(s) URL.
-
-    A SearXNG instance with a misconfigured engine returns redirect wrappers
-    whose host is missing (`http:///go/v1/<token>`). They are not citable and
-    the instance does not serve them either, so they never leave the proxy.
-    """
     if not isinstance(url, str):
         return False
     parsed = urlparse(url)
@@ -105,12 +100,7 @@ def _is_search_name(name: str) -> bool:
 
 
 def enable(anthropic_request: AnthropicRequest, always: bool = False) -> None:
-    """Swap a client-declared hosted search tool for the proxy's own function tool.
-
-    `always=True` adds it even when the client declares nothing (Codex app builds
-    do not offer search). Without a configured SearXNG the hosted tool is
-    still removed — the proxy cannot execute it — but ours is not offered.
-    """
+    """Swap a client-declared hosted search tool for the proxy's own function tool."""
     tools = [t for t in (anthropic_request.tools or []) if isinstance(t, dict)]
     kept = [t for t in tools if not is_hosted_search(t)]
     stripped = len(kept) != len(tools)
@@ -124,135 +114,270 @@ def enable(anthropic_request: AnthropicRequest, always: bool = False) -> None:
     anthropic_request.web_search = True
 
 
-class _SearxParser(HTMLParser):
-    """SearXNG result list: <article class="result"><h3><a href>title</a></h3><p class="content">."""
+def _clean_text(value: Optional[str], limit: int = 500) -> str:
+    text = html.unescape(value or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = " ".join(text.split())
+    return text[:limit] + "…" if len(text) > limit else text
+
+
+def _normalize_domains(domains: Optional[List[str]]) -> List[str]:
+    out: List[str] = []
+    for raw in domains or []:
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip().lower()
+        if not value:
+            continue
+        if "://" in value:
+            value = urlparse(value).hostname or ""
+        value = value.lstrip("*.").rstrip(".")
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def _domain_allowed(url: str, allowed: List[str], blocked: List[str]) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+
+    def matches(domain: str) -> bool:
+        return host == domain or host.endswith("." + domain)
+
+    if any(matches(domain) for domain in blocked):
+        return False
+    if allowed and not any(matches(domain) for domain in allowed):
+        return False
+    return True
+
+
+def _decode_bing_url(raw: str) -> str:
+    url = html.unescape(raw or "").strip()
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    if "/ck/a" not in url:
+        return url
+    values = parse_qs(urlparse(url).query).get("u") or []
+    if not values:
+        return url
+    target = values[0]
+    if target.startswith("a1"):
+        encoded = target[2:]
+        encoded += "=" * ((4 - len(encoded) % 4) % 4)
+        try:
+            return base64.urlsafe_b64decode(encoded).decode("utf-8", "replace")
+        except Exception:
+            return url
+    return unquote(target) if target.startswith(("http://", "https://")) else url
+
+
+def _parse_bing_rss(text: str, limit: int = 10) -> List[Dict[str, str]]:
+    root = ET.fromstring(text)
+    results: List[Dict[str, str]] = []
+    for item in root.findall(".//item"):
+        title = _clean_text(item.findtext("title"), 250)
+        url = (item.findtext("link") or "").strip()
+        snippet = _clean_text(item.findtext("description"))
+        if title and url:
+            results.append({"title": title, "url": url, "snippet": snippet})
+        if len(results) >= limit:
+            break
+    return results
+
+
+class _BingHtmlParser(HTMLParser):
+    """Extract the ``li.b_algo`` results from Bing's HTML result page."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.results: List[Dict[str, str]] = []
-        self._in_article = False
+        self._in_item = False
         self._in_heading = False
         self._capture: Optional[str] = None
         self._buffer: List[str] = []
+        self._current: Optional[Dict[str, str]] = None
+        self._title_done = False
+        self._snippet_done = False
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         attributes = dict(attrs)
         classes = (attributes.get("class") or "").split()
-        if tag == "article" and "result" in classes:
-            self.results.append({"title": "", "url": "", "snippet": ""})
-            self._in_article = True
-        elif self._in_article and tag == "h3":
+        if tag == "li" and "b_algo" in classes:
+            self._current = {"title": "", "url": "", "snippet": ""}
+            self.results.append(self._current)
+            self._in_item = True
+            self._title_done = False
+            self._snippet_done = False
+        elif self._in_item and tag == "h2":
             self._in_heading = True
-        elif self._in_heading and tag == "a" and self.results:
-            self.results[-1]["url"] = attributes.get("href") or ""
-            self._capture, self._buffer = "title", []
-        elif self._in_article and tag == "p" and "content" in classes and self.results:
-            self._capture, self._buffer = "snippet", []
+        elif self._in_item and self._in_heading and tag == "a" and not self._title_done:
+            self._current["url"] = _decode_bing_url(attributes.get("href") or "")
+            self._capture = "title"
+            self._buffer = []
+        elif self._in_item and tag == "p" and not self._snippet_done and not self._in_heading:
+            self._capture = "snippet"
+            self._buffer = []
 
     def handle_data(self, data: str) -> None:
         if self._capture:
             self._buffer.append(data)
 
     def handle_endtag(self, tag: str) -> None:
+        if not self._in_item:
+            return
         if tag == "a" and self._capture == "title":
-            self.results[-1]["title"] = " ".join("".join(self._buffer).split())
+            self._current["title"] = _clean_text("".join(self._buffer), 250)
             self._capture = None
+            self._title_done = True
         elif tag == "p" and self._capture == "snippet":
-            self.results[-1]["snippet"] = " ".join("".join(self._buffer).split())
+            text = _clean_text("".join(self._buffer), 500)
+            if text and not self._current["snippet"]:
+                self._current["snippet"] = text
             self._capture = None
-        elif tag == "h3":
+            self._snippet_done = True
+        elif tag == "h2":
             self._in_heading = False
-        elif tag == "article":
-            self._in_article = False
+        elif tag == "li":
+            self._in_item = False
+            self._in_heading = False
+            self._capture = None
+            self._current = None
 
 
-async def _fetch_results(query: str, limit: int) -> List[Dict[str, str]]:
-    base = secrets_store.get_searxng_url().rstrip("/")
-    if not base:
-        return []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
-        # The HTML view avoids requiring `formats: [html, json]` in the instance config.
-        response = await client.get(
-            f"{base}/search", params={"q": query}, headers={"User-Agent": _USER_AGENT}
-        )
-        response.raise_for_status()
-    parser = _SearxParser()
-    parser.feed(response.text)
-    usable = [r for r in parser.results if _is_citable_url(r["url"])]
-    dropped = len(parser.results) - len(usable)
-    if dropped:
-        log_warn(
-            f"[🌐] Dropped {dropped} result(s) without an absolute URL for {query!r} — "
-            "check the SearXNG engine configuration (each engine needs a reachable base_url)"
-        )
-    return usable[:limit]
+def _parse_bing_html(text: str, limit: int = 10) -> List[Dict[str, str]]:
+    parser = _BingHtmlParser()
+    parser.feed(text)
+    return [
+        result for result in parser.results
+        if result["title"] and result["url"]
+    ][:limit]
+
+
+async def _fetch_backend(
+    client: httpx.AsyncClient, backend: str, query: str, limit: int
+) -> List[Dict[str, str]]:
+    params = {"q": query}
+    if backend == "bing_rss":
+        params["format"] = "rss"
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    response = await client.get(BING_SEARCH_URL, params=params, headers=headers)
+    response.raise_for_status()
+    if backend == "bing_rss":
+        return _parse_bing_rss(response.text, limit)
+    return _parse_bing_html(response.text, limit)
+
+
+async def _search_results(
+    query: str,
+    limit: int,
+    allowed_domains: Optional[List[str]] = None,
+    blocked_domains: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, str]], str]:
+    allowed = _normalize_domains(allowed_domains)
+    blocked = _normalize_domains(blocked_domains)
+    errors: List[str] = []
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(12.0, connect=5.0),
+        follow_redirects=True,
+    ) as client:
+        for backend in BACKENDS:
+            try:
+                raw = await _fetch_backend(client, backend, query, max(limit * 2, 10))
+                parsed = [
+                    result for result in raw
+                    if _is_citable_url(result.get("url", ""))
+                ]
+                usable = [
+                    result for result in parsed
+                    if _domain_allowed(result["url"], allowed, blocked)
+                ]
+                dropped = len(raw) - len(parsed)
+                if dropped:
+                    log_warn(
+                        f"[🌐] Dropped {dropped} result(s) without an absolute URL for {query!r}"
+                    )
+                if usable:
+                    return usable[:limit], backend
+            except Exception as exc:
+                errors.append(f"{backend}: {exc}")
+                log_warn(f"[🌐] {backend} search failed for {query!r}: {exc}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    return [], ""
 
 
 async def probe() -> Dict[str, Any]:
-    """Check the configured instance without running a model turn.
-
-    The dashboard calls this so "configured" is not mistaken for "reachable".
-    It performs a real search so a broken engine configuration (results with no
-    absolute URL) is visible too.
-    """
-    base = secrets_store.get_searxng_url().rstrip("/")
+    """Run a real search so the dashboard can show whether the backend works."""
     status: Dict[str, Any] = {
-        "configured": bool(base),
+        "configured": True,
         "ok": False,
-        "url": base,
+        "provider": "builtin",
+        "backends": list(BACKENDS),
+        "backend": "",
         "latency_ms": None,
         "results": 0,
-        "dropped": 0,
         "error": "",
     }
-    if not base:
-        status["error"] = "No SearXNG URL saved (Settings → Web search)"
-        return status
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0), follow_redirects=True) as client:
-            response = await client.get(
-                f"{base}/search", params={"q": "key-router availability check"},
-                headers={"User-Agent": _USER_AGENT},
-            )
-            response.raise_for_status()
+        results, backend = await _search_results("key-router availability check", 3)
         status["latency_ms"] = int((time.monotonic() - started) * 1000)
-        parser = _SearxParser()
-        parser.feed(response.text)
-        usable = [r for r in parser.results if _is_citable_url(r["url"])]
-        status["results"] = len(usable)
-        status["dropped"] = len(parser.results) - len(usable)
-        if not parser.results:
-            status["error"] = "The instance answered but returned no results — check its engine configuration"
-        elif not usable:
-            status["error"] = (
-                "Every result had a relative URL — an engine is missing its base_url "
-                "(often Google CSE) in the SearXNG settings"
-            )
-        else:
+        status["results"] = len(results)
+        status["backend"] = backend
+        if results:
             status["ok"] = True
+        else:
+            status["error"] = "Search backends returned no usable results"
     except Exception as exc:
         status["latency_ms"] = int((time.monotonic() - started) * 1000)
         status["error"] = f"{exc.__class__.__name__}: {exc}"
     return status
 
 
-async def search(query: str, limit: int = MAX_RESULTS) -> List[Dict[str, str]]:
+async def search(
+    query: str,
+    limit: int = MAX_RESULTS,
+    allowed_domains: Optional[List[str]] = None,
+    blocked_domains: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
     """Search the web and return up to `limit` results (title, url, snippet)."""
     key = query.strip().lower()
     if not key:
         return []
-    cached = _cache.get(key)
+    cache_key = "|".join([
+        key,
+        ",".join(sorted(_normalize_domains(allowed_domains))),
+        ",".join(sorted(_normalize_domains(blocked_domains))),
+    ])
+    cached = _cache.get(cache_key)
     if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS:
         return cached[1]
     try:
-        results = await _fetch_results(query, limit)
-    except Exception as exc:  # network, HTTP error, or an unexpected page shape
+        results, backend = await _search_results(
+            query, limit, allowed_domains, blocked_domains
+        )
+    except Exception as exc:
         log_warn(f"[🌐] web search failed for {query!r}: {exc}")
         return []
-    if len(_cache) >= MAX_CACHE_ENTRIES:
-        _cache.pop(next(iter(_cache)))
-    _cache[key] = (time.monotonic(), results)
+    if results:
+        if len(_cache) >= MAX_CACHE_ENTRIES:
+            _cache.pop(next(iter(_cache)))
+        _cache[cache_key] = (time.monotonic(), results)
+        logger.info(f"[🌐] web search {query!r} → {len(results)} result(s) ({backend})")
     return results
 
 
@@ -265,6 +390,188 @@ def format_results(query: str, results: List[Dict[str, str]]) -> str:
         if result.get("snippet"):
             lines.append(f"   {result['snippet']}")
     return "\n".join(lines)
+
+
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    return ""
+
+
+def _request_system_text(request: AnthropicRequest) -> str:
+    return _content_text(request.system)
+
+
+def _request_user_text(request: AnthropicRequest) -> str:
+    for message in reversed(request.messages or []):
+        if message.role == "user":
+            return _content_text(message.content)
+    return ""
+
+
+def claude_side_query(
+    request: AnthropicRequest,
+) -> Optional[Tuple[str, List[str], List[str]]]:
+    """Detect Claude Code's hosted-search side query and return its query/domain filters."""
+    system_text = _request_system_text(request)
+    user_text = _request_user_text(request)
+    hosted = any(
+        isinstance(tool, dict) and str(tool.get("type", "")).startswith("web_search")
+        for tool in (request.tools or [])
+    )
+    side_marker = (
+        CLAUDE_SIDE_QUERY_SYSTEM in system_text
+        or (CLAUDE_SIDE_QUERY_USER_PREFIX in user_text and hosted)
+    )
+    if not side_marker:
+        return None
+    index = user_text.rfind(CLAUDE_SIDE_QUERY_USER_PREFIX)
+    if index == -1:
+        return None
+    query = user_text[index + len(CLAUDE_SIDE_QUERY_USER_PREFIX):].strip()
+    query = query.splitlines()[0].strip() if query else ""
+    if not query:
+        return None
+    allowed: List[str] = []
+    blocked: List[str] = []
+    for tool in request.tools or []:
+        if isinstance(tool, dict) and str(tool.get("type", "")).startswith("web_search"):
+            allowed = tool.get("allowed_domains") or []
+            blocked = tool.get("blocked_domains") or []
+            break
+    return query, allowed, blocked
+
+
+def _side_query_summary(query: str, results: List[Dict[str, str]]) -> str:
+    if not results:
+        return f'No web search results found for "{query}".'
+    lines = [f'Search results for "{query}":']
+    for index, result in enumerate(results, 1):
+        lines.append(f"{index}. {result['title']} — {result['url']}")
+        if result.get("snippet"):
+            lines.append(f"   {result['snippet']}")
+    return "\n".join(lines)
+
+
+def _side_query_blocks(query: str, results: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    tool_id = f"srvtoolu_{uuid.uuid4().hex[:24]}"
+    result_items = [
+        {
+            "type": "web_search_result",
+            "url": result["url"],
+            "title": result["title"],
+            "snippet": result.get("snippet", ""),
+        }
+        for result in results
+    ]
+    return [
+        {
+            "type": "server_tool_use",
+            "id": tool_id,
+            "name": "web_search",
+            "input": {"query": query},
+        },
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": tool_id,
+            "content": result_items,
+        },
+        {
+            "type": "text",
+            "text": _side_query_summary(query, results),
+        },
+    ]
+
+
+def claude_side_query_response(
+    model: str, query: str, results: List[Dict[str, str]]
+) -> AnthropicResponse:
+    blocks = _side_query_blocks(query, results)
+    summary = blocks[-1]["text"]
+    return AnthropicResponse(
+        id=f"msg_{uuid.uuid4().hex[:24]}",
+        model=model,
+        content=blocks,
+        stop_reason="end_turn",
+        usage=AnthropicUsage(
+            input_tokens=max(1, len(query.split()) * 2),
+            output_tokens=max(1, len(summary) // 4),
+        ),
+    )
+
+
+def claude_side_query_events(
+    model: str, query: str, results: List[Dict[str, str]]
+) -> List[SSEEvent]:
+    blocks = _side_query_blocks(query, results)
+    server_tool_use, search_result, text_block = blocks
+    msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+    summary = text_block["text"]
+    events = [
+        SSEEvent(event="message_start", data={
+            "type": "message_start",
+            "message": {
+                "id": msg_id, "type": "message", "role": "assistant",
+                "content": [], "model": model,
+                "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": max(1, len(query.split()) * 2), "output_tokens": 0},
+            },
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": server_tool_use["id"],
+                "name": server_tool_use["name"],
+                "input": {},
+            },
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 0,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps({"query": query}, ensure_ascii=False),
+            },
+        }),
+        SSEEvent(event="content_block_stop", data={
+            "type": "content_block_stop", "index": 0,
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 1,
+            "content_block": search_result,
+        }),
+        SSEEvent(event="content_block_stop", data={
+            "type": "content_block_stop", "index": 1,
+        }),
+        SSEEvent(event="content_block_start", data={
+            "type": "content_block_start", "index": 2,
+            "content_block": {"type": "text", "text": ""},
+        }),
+        SSEEvent(event="content_block_delta", data={
+            "type": "content_block_delta", "index": 2,
+            "delta": {"type": "text_delta", "text": summary},
+        }),
+        SSEEvent(event="content_block_stop", data={
+            "type": "content_block_stop", "index": 2,
+        }),
+        SSEEvent(event="message_delta", data={
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": max(1, len(summary) // 4)},
+        }),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+    return events
 
 
 def extract_tool_uses(events: List[SSEEvent]) -> List[Dict[str, Any]]:
@@ -314,18 +621,11 @@ def response_tool_uses(response: AnthropicResponse) -> List[Dict[str, Any]]:
 
 
 def _search_calls(calls: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
-    """Split our tool calls from the turn.
-
-    Returns (ours, mixed). A mixed turn also asks the client to run its own tools,
-    so we cannot answer it ourselves and must not leak a tool_use the client
-    cannot execute.
-    """
     ours = [call for call in calls if _is_search_name(call["name"])]
     return ours, bool(ours) and len(ours) != len(calls)
 
 
 def _drop_search_blocks(events: List[SSEEvent]) -> List[SSEEvent]:
-    """Remove our search tool_use blocks from an outgoing stream."""
     ours = set()
     for event in events:
         if event.data.get("type") == "content_block_start":
@@ -354,15 +654,11 @@ def _without_search_blocks(response: AnthropicResponse) -> AnthropicResponse:
 async def _run_calls(calls: List[Dict[str, Any]]) -> Dict[str, str]:
     results: Dict[str, str] = {}
     for call in calls:
-        if not configured():
-            results[call["id"]] = NOT_CONFIGURED
-            continue
         query = str((call.get("input") or {}).get("query") or "").strip()
         if not query:
             results[call["id"]] = f"{SEARCH_TOOL_NAME} needs a non-empty `query`."
             continue
         found = await search(query)
-        logger.info(f"[🌐] {SEARCH_TOOL_NAME} {query!r} → {len(found)} result(s)")
         results[call["id"]] = format_results(query, found)
     return results
 
@@ -392,6 +688,138 @@ def _withdraw(anthropic_request: AnthropicRequest) -> None:
         anthropic_request.system.append({"type": "text", "text": note})
     else:
         anthropic_request.system = ((anthropic_request.system or "") + "\n\n" + note).strip()
+
+
+async def stream_with_search(provider, anthropic_request: AnthropicRequest):
+    """Stream provider events live, intercepting only our search tool calls.
+
+    A round that calls the proxy search tool is suppressed on the wire and
+    answered by re-calling the provider, continuing the same client message.
+    Normal turns still stream token-by-token.
+    """
+    from proxy.context_recovery import stream_with_context_recovery
+
+    used = 0
+    message_started = False
+    next_index = 0
+
+    while True:
+        raw_to_out: Dict[Any, int] = {}
+        search_blocks: Dict[Any, Dict[str, Any]] = {}
+        search_calls: List[Dict[str, Any]] = []
+        client_tools = 0
+        round_start_usage: Dict[str, Any] = {}
+        round_usage: Dict[str, Any] = {}
+        round_stop_reason: Optional[str] = None
+
+        async for event in stream_with_context_recovery(provider, anthropic_request):
+            data = event.data
+            event_type = data.get("type")
+
+            if event_type == "message_start":
+                usage = (data.get("message") or {}).get("usage") or {}
+                if isinstance(usage, dict):
+                    round_start_usage = dict(usage)
+                if not message_started:
+                    message_started = True
+                    yield event
+                continue
+
+            if event_type == "content_block_start":
+                block = data.get("content_block") or {}
+                raw_index = data.get("index", 0)
+                if block.get("type") == "tool_use" and _is_search_name(block.get("name")):
+                    search_blocks[raw_index] = {
+                        "id": block.get("id", ""),
+                        "name": block.get("name", ""),
+                        "partial": "",
+                    }
+                    continue
+                out_index = next_index
+                next_index += 1
+                raw_to_out[raw_index] = out_index
+                if block.get("type") == "tool_use":
+                    client_tools += 1
+                yield SSEEvent(
+                    event=event.event,
+                    data={**data, "index": out_index},
+                ) if raw_index != out_index else event
+                continue
+
+            if event_type == "content_block_delta":
+                raw_index = data.get("index", 0)
+                if raw_index in search_blocks:
+                    delta = data.get("delta") or {}
+                    if delta.get("type") == "input_json_delta":
+                        search_blocks[raw_index]["partial"] += delta.get("partial_json") or ""
+                    continue
+                if raw_index in raw_to_out:
+                    out_index = raw_to_out[raw_index]
+                    yield SSEEvent(
+                        event=event.event,
+                        data={**data, "index": out_index},
+                    ) if raw_index != out_index else event
+                continue
+
+            if event_type == "content_block_stop":
+                raw_index = data.get("index", 0)
+                if raw_index in search_blocks:
+                    block = search_blocks.pop(raw_index)
+                    try:
+                        payload = json.loads(block["partial"]) if block["partial"].strip() else {}
+                    except json.JSONDecodeError:
+                        payload = {}
+                    search_calls.append({
+                        "id": block["id"],
+                        "name": block["name"],
+                        "input": payload if isinstance(payload, dict) else {},
+                    })
+                    continue
+                if raw_index in raw_to_out:
+                    out_index = raw_to_out.pop(raw_index)
+                    yield SSEEvent(
+                        event=event.event,
+                        data={**data, "index": out_index},
+                    ) if raw_index != out_index else event
+                continue
+
+            if event_type == "message_delta":
+                usage = data.get("usage") or {}
+                if isinstance(usage, dict):
+                    round_usage = dict(usage)
+                reason = (data.get("delta") or {}).get("stop_reason")
+                if reason:
+                    round_stop_reason = reason
+                continue
+
+            if event_type == "message_stop":
+                break
+
+            if event_type == "error":
+                yield event
+                return
+
+            yield event
+
+        if not message_started:
+            return
+
+        if search_calls and client_tools == 0 and used < MAX_SEARCHES_PER_REQUEST:
+            _append_exchange(anthropic_request, search_calls, await _run_calls(search_calls))
+            used += 1
+            if used >= MAX_SEARCHES_PER_REQUEST:
+                _withdraw(anthropic_request)
+            continue
+
+        stop_reason = round_stop_reason or ("tool_use" if client_tools else "end_turn")
+        usage = {**round_start_usage, **round_usage}
+        yield SSEEvent(event="message_delta", data={
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason or "end_turn", "stop_sequence": None},
+            "usage": usage,
+        })
+        yield SSEEvent(event="message_stop", data={"type": "message_stop"})
+        return
 
 
 async def run_stream(

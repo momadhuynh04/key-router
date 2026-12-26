@@ -13,7 +13,7 @@ Flow:
 import json
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from models.anthropic import AnthropicRequest, AnthropicResponse, Message
 from models.events import SSEEvent
@@ -221,11 +221,12 @@ def anthropic_response_to_openai_chat(resp: AnthropicResponse, requested_model: 
             "message": _message_content_to_openai(resp),
             "finish_reason": finish_reason
         }],
-        "usage": {
-            "prompt_tokens": resp.usage.input_tokens,
-            "completion_tokens": resp.usage.output_tokens,
-            "total_tokens": resp.usage.input_tokens + resp.usage.output_tokens
-        }
+        "usage": _openai_usage(
+            prompt_tokens=resp.usage.input_tokens,
+            completion_tokens=resp.usage.output_tokens,
+            cached_tokens=resp.usage.cache_read_input_tokens,
+            reasoning_tokens=resp.usage.reasoning_tokens,
+        )
     }
 
 
@@ -237,8 +238,40 @@ def _sse_data(payload: Dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def openai_error_line(message: str) -> str:
-    return _sse_data({"error": {"message": message, "type": "api_error", "code": None}})
+def _openai_usage(
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+    reasoning_tokens: int = 0,
+) -> Dict[str, Any]:
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    if cached_tokens:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+    if reasoning_tokens:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return usage
+
+
+def openai_error_line(
+    message: str,
+    *,
+    code: Optional[str] = None,
+    error_type: Optional[str] = None,
+    param: Optional[str] = None,
+) -> str:
+    error: Dict[str, Any] = {
+        "message": message,
+        "type": error_type or "api_error",
+        "code": code,
+    }
+    if param is not None:
+        error["param"] = param
+    return _sse_data({"error": error})
 
 
 def _chunk(chat_id: str, model: str, delta: Dict[str, Any],
@@ -258,12 +291,16 @@ def _chunk(chat_id: str, model: str, delta: Dict[str, Any],
 async def anthropic_events_to_openai_stream(
     events: AsyncIterator[SSEEvent],
     requested_model: str,
+    on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> AsyncIterator[str]:
     """Consume Anthropic SSEEvents from a provider and emit OpenAI SSE chunk lines."""
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     prompt_tokens = 0
     completion_tokens = 0
+    cached_tokens = 0
+    reasoning_tokens = 0
     finish_reason: Optional[str] = None
+    stop_reason: Optional[str] = None
     tool_index = -1
 
     yield _chunk(chat_id, requested_model, {"role": "assistant", "content": ""})
@@ -305,19 +342,43 @@ async def anthropic_events_to_openai_stream(
             stop_reason = data.get("delta", {}).get("stop_reason")
             if stop_reason:
                 finish_reason = "tool_calls" if stop_reason == "tool_use" else "stop"
-            completion_tokens = data.get("usage", {}).get("output_tokens", completion_tokens)
+            usage = data.get("usage", {}) or {}
+            completion_tokens = usage.get("output_tokens", completion_tokens)
+            if usage.get("input_tokens"):
+                prompt_tokens = usage.get("input_tokens", prompt_tokens)
+            if usage.get("cache_read_input_tokens"):
+                cached_tokens = usage.get("cache_read_input_tokens", 0)
+            if usage.get("reasoning_tokens"):
+                reasoning_tokens = usage.get("reasoning_tokens", 0)
 
         elif event_type == "error":
-            yield openai_error_line(data.get("error", {}).get("message", "Unknown provider error"))
+            error_obj = data.get("error", {}) if isinstance(data.get("error"), dict) else {}
+            yield openai_error_line(
+                error_obj.get("message", "Unknown provider error"),
+                code=error_obj.get("code"),
+                error_type=error_obj.get("type"),
+                param=error_obj.get("param"),
+            )
             yield "data: [DONE]\n\n"
             return
 
         elif event_type == "message_stop":
             break
 
-    total = prompt_tokens + completion_tokens
+    if on_complete is not None:
+        try:
+            on_complete({
+                "finish_reason": finish_reason,
+                "stop_reason": stop_reason,
+                "has_tool": tool_index >= 0,
+            })
+        except Exception:
+            pass
     yield _chunk(chat_id, requested_model, {}, finish_reason=finish_reason,
-                 usage={"prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total})
+                 usage=_openai_usage(
+                     prompt_tokens=prompt_tokens,
+                     completion_tokens=completion_tokens,
+                     cached_tokens=cached_tokens,
+                     reasoning_tokens=reasoning_tokens,
+                 ))
     yield "data: [DONE]\n\n"

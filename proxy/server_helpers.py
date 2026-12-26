@@ -5,7 +5,11 @@ import platform
 import shutil
 import subprocess
 
+from config.codex_models import route_display_name
+
 PROXY_URL = "http://127.0.0.1:8082"
+CLAUDE_MANAGED_ROUTE_PREFIX = "key-router route '"
+CLAUDE_BUILTIN_ALIASES = {"opus", "sonnet", "haiku", "fable", "claude"}
 
 IDE_DEFINITIONS = [
     {"id": "vscode", "name": "VS Code", "binary": "code", "config_dir": "Code", "supports_claude_extension": True},
@@ -91,13 +95,135 @@ def _proxy_env() -> dict:
         "FREECLAUDE_API_KEY": "key-router",
     }
 
+def _claude_route_for_settings(data):
+    """Return (slug, target) for the Claude Code route matching its selected model."""
+    try:
+        from config.model_map import model_mapper
+
+        mappings = dict(model_mapper.get_all())
+        if not mappings:
+            return "", ""
+        current = str(data.get("model") or "").strip()
+        if current:
+            try:
+                key, target = model_mapper.match(current)
+                if key and target and key != "codex":
+                    return _claude_slug(key), target
+            except Exception:
+                pass
+        if "claude" in mappings and mappings["claude"]:
+            return _claude_slug("claude"), mappings["claude"]
+        for key, target in mappings.items():
+            if "claude" in str(key).lower() and target:
+                return _claude_slug(key), target
+    except Exception:
+        pass
+    return "", ""
+
+
+def _claude_slug(mapping_key):
+    """Prefix built-in aliases so Claude Code treats them as our custom model.
+
+    The prefixed id still resolves through ModelMapper's keyword/family fallback.
+    """
+    if mapping_key in CLAUDE_BUILTIN_ALIASES:
+        return f"kr-{mapping_key}"
+    return mapping_key
+
+
+def _claude_behaves_as(current_model):
+    model = str(current_model or "").lower()
+    if "opus" in model:
+        return "claude-opus-4-8"
+    if "sonnet" in model:
+        return "claude-sonnet-4-6"
+    if "haiku" in model:
+        return "claude-haiku-4-5"
+    if "fable" in model:
+        return "claude-fable-5-1"
+    return "claude-sonnet-4-6"
+
+
+def _apply_claude_model_display(data):
+    slug, target = _claude_route_for_settings(data)
+    if not slug or not target:
+        return False
+    changed = False
+    env = data.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        data["env"] = env
+        changed = True
+    if env.get("ANTHROPIC_MODEL") != slug:
+        env["ANTHROPIC_MODEL"] = slug
+        changed = True
+    option = {
+        "model": slug,
+        "label": route_display_name(target),
+        "description": f"{CLAUDE_MANAGED_ROUTE_PREFIX}{slug}' -> {target}",
+        "behavesAs": _claude_behaves_as(data.get("model")),
+    }
+    # Keep the user's own rows; replace only key-router's managed row.
+    picker = data.get("modelPicker")
+    if isinstance(picker, dict) and isinstance(picker.get("options"), list):
+        options = [
+            row for row in picker["options"]
+            if not (
+                isinstance(row, dict)
+                and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
+            )
+        ]
+        options.append(option)
+        new_picker = dict(picker)
+        new_picker["options"] = options
+    else:
+        new_picker = {"options": [option], "replaceBuiltInOptions": True}
+    if data.get("modelPicker") != new_picker:
+        data["modelPicker"] = new_picker
+        changed = True
+    return changed
+
+
+def _claude_points_at_proxy(data):
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return False
+    return str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/") == PROXY_URL
+
+
 def _setup_claude_env():
-    return _safe_merge_json(claude_settings_path(), {
-        "env": {
-            "ANTHROPIC_BASE_URL": PROXY_URL,
-            "ANTHROPIC_API_KEY": "key-router"
-        }
-    })
+    path = claude_settings_path()
+    data = _read_json_file(path)
+    changed = False
+    env = data.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        data["env"] = env
+        changed = True
+    for key, value in {
+        "ANTHROPIC_BASE_URL": PROXY_URL,
+        "ANTHROPIC_API_KEY": "key-router",
+    }.items():
+        if env.get(key) != value:
+            env[key] = value
+            changed = True
+    if _apply_claude_model_display(data):
+        changed = True
+    if changed:
+        _write_json_file(path, data)
+    return changed
+
+
+def sync_claude_model_display(settings_path=None):
+    """Refresh the model label in an already-configured Claude Code settings file."""
+    path = settings_path or claude_settings_path()
+    data = _read_json_file(path)
+    if not _claude_points_at_proxy(data):
+        return False
+    if not _apply_claude_model_display(data):
+        return False
+    _write_json_file(path, data)
+    return True
 
 
 def claude_settings_path() -> str:
@@ -126,10 +252,7 @@ def _write_json_file(path, data):
 
 def claude_code_configured() -> bool:
     """True when Claude Code's settings still point at this proxy."""
-    env = _read_json_file(claude_settings_path()).get("env")
-    if not isinstance(env, dict):
-        return False
-    return str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/") == PROXY_URL
+    return _claude_points_at_proxy(_read_json_file(claude_settings_path()))
 
 
 def _remove_ide_login_override():
@@ -165,8 +288,40 @@ def uninstall_claude_code(settings_path=None):
         if env.get("ANTHROPIC_API_KEY") == "key-router":
             env.pop("ANTHROPIC_API_KEY", None)
             removed.append("ANTHROPIC_API_KEY")
+        picker = data.get("modelPicker")
+        managed_options = []
+        if isinstance(picker, dict) and isinstance(picker.get("options"), list):
+            managed_options = [
+                row for row in picker["options"]
+                if isinstance(row, dict)
+                and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
+            ]
+        managed_models = {row.get("model") for row in managed_options if row.get("model")}
+        env_model = env.get("ANTHROPIC_MODEL")
+        if env_model in managed_models or env_model in {"kr-claude", "kr-opus", "kr-sonnet", "kr-haiku", "kr-fable"}:
+            env.pop("ANTHROPIC_MODEL", None)
+            removed.append("ANTHROPIC_MODEL")
         if not env:
             data.pop("env", None)
+    if isinstance(data.get("modelPicker"), dict):
+        picker = data["modelPicker"]
+        options = picker.get("options")
+        if isinstance(options, list):
+            kept = [
+                row for row in options
+                if not (
+                    isinstance(row, dict)
+                    and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
+                )
+            ]
+            if len(kept) != len(options):
+                removed.append("modelPicker")
+                if kept:
+                    new_picker = dict(picker)
+                    new_picker["options"] = kept
+                    data["modelPicker"] = new_picker
+                else:
+                    data.pop("modelPicker", None)
     if removed:
         _write_json_file(path, data)
     return {

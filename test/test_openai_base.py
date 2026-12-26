@@ -6,8 +6,6 @@ from provider.openai_base import (
     _openai_tool_calls_to_anthropic,
     _repair_tool_call_pairing,
     _is_context_length_error,
-    _drop_old_images,
-    _truncate_history,
     NO_TOOL_RESULT,
     OpenAIBaseProvider
 )
@@ -510,69 +508,132 @@ async def test_anthropic_native_body_drops_extra_body():
 def test_is_context_length_error():
     assert _is_context_length_error('{"code": "context_length_exceeded"}')
     assert _is_context_length_error("This request exceeds the model's maximum context length")
+    assert _is_context_length_error("prompt is too long: 300000 tokens > 200000 maximum")
+    assert _is_context_length_error("input token count exceeds the maximum number of tokens")
     assert not _is_context_length_error("insufficient tool messages")
 
 
-def test_drop_old_images_keeps_the_newest():
-    body = {"messages": [
-        {"role": "user", "content": [
+def test_drop_all_but_newest_keeps_the_newest():
+    from proxy.image_context import drop_all_but_newest
+    request = AnthropicRequest(model="m", messages=[
+        Message(role="user", content=[
             {"type": "text", "text": "old"},
-            {"type": "image_url", "image_url": {"url": "data:old"}},
-        ]},
-        {"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "old"}},
+        ]),
+        Message(role="user", content=[
             {"type": "text", "text": "new"},
-            {"type": "image_url", "image_url": {"url": "data:new"}},
-        ]},
-    ]}
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "new"}},
+        ]),
+    ])
 
-    assert _drop_old_images(body) is True
-    assert body["messages"][0]["content"][1] == {
-        "type": "text", "text": "[earlier image omitted: conversation context limit]"
-    }
-    assert body["messages"][1]["content"][1]["image_url"]["url"] == "data:new"
+    assert drop_all_but_newest(request) is True
+    assert request.messages[0].content[1]["type"] == "text"
+    assert request.messages[1].content[1]["type"] == "image"
 
 
-def test_truncate_history_keeps_system_and_tail():
-    body = {"messages": [{"role": "system", "content": "sys"}] + [
-        {"role": "user", "content": str(i)} for i in range(10)
-    ]}
+def test_drop_oldest_turns_keeps_last_turn():
+    from proxy.context_shrink import drop_oldest_turns
+    request = AnthropicRequest(model="m", messages=[
+        Message(role="user", content="a"),
+        Message(role="assistant", content="b"),
+        Message(role="user", content="c"),
+        Message(role="assistant", content="d"),
+        Message(role="user", content="e"),
+    ])
 
-    assert _truncate_history(body, keep_last=3) is True
-    assert body["messages"][0] == {"role": "system", "content": "sys"}
-    assert [m["content"] for m in body["messages"][1:]] == ["7", "8", "9"]
+    assert drop_oldest_turns(request) is True
+    assert request.messages[-1].content == "e"
+    assert request.messages[0].role == "user"
 
 
 @pytest.mark.asyncio
-@patch('httpx.AsyncClient.post')
-async def test_generate_retries_on_context_length(mock_post):
-    error_response = MagicMock()
-    error_response.status_code = 400
-    error_response.text = '{"error":{"code":"context_length_exceeded"}}'
-
-    ok_response = MagicMock()
-    ok_response.status_code = 200
-    ok_response.raise_for_status.return_value = None
-    ok_response.json.return_value = {
-        "id": "x", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-    }
-    mock_post.side_effect = [error_response, ok_response]
-
-    body = {"messages": [
-        {"role": "user", "content": [
-            {"type": "text", "text": "old"},
-            {"type": "image_url", "image_url": {"url": "data:old"}},
-        ]},
-        {"role": "user", "content": [
-            {"type": "text", "text": "new"},
-            {"type": "image_url", "image_url": {"url": "data:new"}},
-        ]},
-    ]}
+async def test_translate_request_requests_stream_usage():
     provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="test")
-    response = await provider.generate(body)
+    request = AnthropicRequest(
+        model="test",
+        messages=[Message(role="user", content="hi")],
+        stream=True,
+    )
+    body = await provider.translate_request(request)
+    assert body["stream_options"] == {"include_usage": True}
 
-    assert response.content[0]["text"] == "ok"
-    assert mock_post.await_count == 2
-    resent = mock_post.call_args_list[1].kwargs["json"]
-    assert resent["messages"][0]["content"][1]["type"] == "text"
-    assert resent["messages"][1]["content"][1]["image_url"]["url"] == "data:new"
+
+@pytest.mark.asyncio
+async def test_stream_reports_usage_from_upstream():
+    """Streaming usage must not be 0: Codex tracks context fill from it."""
+    provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="test")
+
+    class FakeResponse:
+        status_code = 200
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}'
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+            yield 'data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}'
+            yield 'data: [DONE]'
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        def stream(self, *args, **kwargs):
+            return FakeResponse()
+
+    with patch('provider.openai_base.httpx.AsyncClient', FakeClient):
+        events = [ev async for ev in provider.stream({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        })]
+
+    start = events[0].data
+    assert start["type"] == "message_start"
+    assert start["message"]["usage"]["input_tokens"] > 0
+    delta = next(ev.data for ev in events if ev.data["type"] == "message_delta")
+    assert delta["usage"]["input_tokens"] == 42
+    assert delta["usage"]["output_tokens"] == 7
+    assert delta["usage"]["cache_read_input_tokens"] == 5
+    assert delta["usage"]["reasoning_tokens"] == 3
+
+
+@pytest.mark.asyncio
+async def test_translate_request_honors_responses_parameters():
+    provider = OpenAIBaseProvider(base_url="http://test", api_key="test", target_model="gpt-test")
+    request = AnthropicRequest.model_validate({
+        "model": "gpt-5-codex",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "t", "description": "", "input_schema": {"type": "object", "properties": {}}}],
+        "parallel_tool_calls": False,
+        "reasoning_effort": "high",
+        "response_format": {"type": "json_object"},
+    })
+    body = await provider.translate_request(request)
+
+    assert body["parallel_tool_calls"] is False
+    assert body["reasoning_effort"] == "high"
+    assert body["response_format"] == {"type": "json_object"}
+
+
+def test_anthropic_wire_body_strips_internal_fields_and_defaults_max_tokens():
+    from provider.base import DEFAULT_ANTHROPIC_MAX_TOKENS, anthropic_wire_body
+
+    request = AnthropicRequest.model_validate({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "high",
+        "parallel_tool_calls": False,
+        "response_format": {"type": "json_object"},
+        "tool_meta": {"t": {"custom": True}},
+        "web_search": True,
+    })
+    body = anthropic_wire_body(request)
+
+    assert body["max_tokens"] == DEFAULT_ANTHROPIC_MAX_TOKENS
+    for field in ("reasoning_effort", "parallel_tool_calls", "response_format", "tool_meta", "web_search"):
+        assert field not in body

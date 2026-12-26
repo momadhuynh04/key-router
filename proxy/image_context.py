@@ -142,6 +142,16 @@ def _apply(drop: List[Tuple[List[Dict[str, Any]], int]], limit: int, placeholder
             container.append(_placeholder(len(indexes), limit))
 
 
+def drop_all_but_newest(request: AnthropicRequest, keep: int = 1) -> bool:
+    """Context-recovery helper: replace every image except the newest `keep`."""
+    locations = _image_locations(request)
+    if len(locations) <= keep:
+        return False
+    drop = locations[: len(locations) - keep]
+    _apply(drop, keep, True)
+    return True
+
+
 def prune(request: AnthropicRequest, limit_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Prune old images in place. Returns a report (also recorded in `stats()`)."""
     route = route_key_for(request.model)

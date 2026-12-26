@@ -10,7 +10,7 @@ import ToolsPanel from './ToolsPanel'
 import type { Agent } from './AgentModal'
 
 const FAMILY_KEYS = ['claude', 'codex']
-const APP_VERSION = '0.1.34'
+const APP_VERSION = '0.1.35'
 
 function GitHubIcon({ className = 'h-3.5 w-3.5' }: { className?: string }) {
   return (
@@ -48,7 +48,7 @@ function App() {
   const [isLaunching, setIsLaunching] = useState(false);
   const [ideList, setIdeList] = useState<Record<string, { name: string; version: string; binary: string; supports_claude_extension: boolean }>>({});
   const [codexInfo, setCodexInfo] = useState<{ name: string; version: string } | null>(null);
-  const [availableModels, setAvailableModels] = useState<Record<string, string[]>>({ openrouter: [], deepseekplatform: [], googleaistudio: [] });
+  const [availableModels, setAvailableModels] = useState<Record<string, string[]>>({ openrouter: [], deepseekplatform: [], googleaistudio: [], commandcode: [] });
   const [isLoadingModels, setIsLoadingModels] = useState(true);
   const [customProviders, setCustomProviders] = useState<Record<string, any>>({});
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -262,6 +262,7 @@ function App() {
                       <option value="openrouter">OPENROUTER</option>
                       <option value="deepseekplatform">DEEPSEEK</option>
                       <option value="googleaistudio">GOOGLE</option>
+                      <option value="commandcode">COMMAND CODE</option>
                       {Object.keys(customProviders).map(id => (
                         <option key={id} value={id}>{customProviders[id].display_name || id}</option>
                       ))}

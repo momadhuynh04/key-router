@@ -21,6 +21,19 @@ type RuntimeSettings = {
   stream_mode: 'retry' | 'stream'
   rate_limit_rpm: number
   rate_limit_max_wait_sec: number
+  codex_context_window: number
+}
+
+type NotificationSound = {
+  id: string
+  name: string
+  builtin: boolean
+}
+
+type NotificationSettings = {
+  enabled: boolean
+  sound: string
+  sounds: NotificationSound[]
 }
 
 type RouteLimit = { enable?: boolean; max_images?: number; keep_recent?: number; placeholder?: boolean; max_bytes?: number }
@@ -37,8 +50,9 @@ type ImageLimits = {
 type SettingsData = {
   keys: KeyRow[]
   base_urls: BaseUrlRow[]
-  web_search: { searxng_url: string }
+  web_search: { provider: string }
   runtime: RuntimeSettings
+  notifications: NotificationSettings
   image_limits: ImageLimits
   integrations: {
     claude_code: { configured: boolean }
@@ -50,10 +64,11 @@ type SettingsData = {
 type WebSearchStatus = {
   configured: boolean
   ok: boolean
-  url: string
+  provider: string
+  backends: string[]
+  backend: string
   latency_ms: number | null
   results: number
-  dropped: number
   error: string
 }
 
@@ -83,6 +98,7 @@ function endpointHint(id: string): string {
     case 'deepseek_anthropic': return '<base>/v1/messages'
     case 'deepseek_openai': return '<base>/chat/completions'
     case 'google': return '<base>/models/{model}:generateContent'
+    case 'commandcode': return '<base>/chat/completions'
     default: return ''
   }
 }
@@ -94,7 +110,6 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [data, setData] = useState<SettingsData | null>(null)
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({})
   const [baseDrafts, setBaseDrafts] = useState<Record<string, string>>({})
-  const [webSearchDraft, setWebSearchDraft] = useState<string | null>(null)
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeSettings | null>(null)
   const [imageDraft, setImageDraft] = useState<ImageLimits | null>(null)
   const [lastRpm, setLastRpm] = useState(40)
@@ -116,7 +131,8 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
       setSearchStatus(await response.json())
     } catch {
       setSearchStatus({
-        configured: false, ok: false, url: '', latency_ms: null, results: 0, dropped: 0,
+        configured: true, ok: false, provider: 'builtin', backends: [], backend: '',
+        latency_ms: null, results: 0,
         error: 'Could not reach the proxy to run the check.',
       })
     } finally {
@@ -125,8 +141,8 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   }
 
   useEffect(() => {
-    if (data?.web_search.searxng_url) probeSearch()
-  }, [data?.web_search.searxng_url])
+    if (data?.web_search.provider) probeSearch()
+  }, [data?.web_search.provider])
 
   const mutate = async (path: string, method: string, body: unknown, success: string) => {
     setBusy(`${method}:${path}`)
@@ -182,23 +198,6 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     await mutate(`/api/settings/base-urls/${encodeURIComponent(row.id)}`, 'DELETE', undefined, 'Base URL reset to default.')
   }
 
-  const saveWebSearch = async () => {
-    const value = (webSearchDraft ?? data?.web_search.searxng_url ?? '').trim()
-    if (!value) return
-    const ok = await mutate('/api/settings/web-search', 'PUT', { value }, 'Web search configured. Applied on the next request.')
-    if (ok) {
-      setWebSearchDraft(null)
-      probeSearch()
-    }
-  }
-
-  const resetWebSearch = async () => {
-    if (!confirm('Disable web search and remove the SearXNG URL?')) return
-    await mutate('/api/settings/web-search', 'DELETE', undefined, 'Web search disabled.')
-    setWebSearchDraft(null)
-    setSearchStatus(null)
-  }
-
   const runtime = runtimeDraft ?? data?.runtime
 
   const patchRuntime = (patch: Partial<RuntimeSettings>) => {
@@ -227,6 +226,62 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     if (!imageLimits) return
     const current = imageLimits.routes?.[route] ?? {}
     patchImageLimits({ routes: { ...imageLimits.routes, [route]: { ...current, ...patch } } })
+  }
+
+  const saveNotifications = async (patch: Partial<{ enabled: boolean; sound: string }>) => {
+    if (!data) return
+    const current = data.notifications
+    const next = { enabled: current.enabled, sound: current.sound, ...patch }
+    await mutate('/api/settings/notifications', 'PUT', next, 'Notification settings saved.')
+  }
+
+  const uploadNotificationSound = async (file: File) => {
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(file)
+      })
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',', 2)[1] : dataUrl
+      await mutate(
+        '/api/settings/notifications/sound',
+        'POST',
+        { filename: file.name, data_base64: base64 },
+        'Sound uploaded and selected.',
+      )
+    } catch (e: any) {
+      setError(e?.message || String(e))
+    }
+  }
+
+  const testNotificationSound = async () => {
+    if (!data) return
+    setError("")
+    try {
+      const res = await fetch('/api/settings/notifications/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sound: data.notifications.sound }),
+      })
+      if (!res.ok) throw new Error(`Test failed (${res.status})`)
+      setNotice('Playing test sound.')
+    } catch (e: any) {
+      setError(e.message || String(e))
+    }
+  }
+
+  const deleteNotificationSound = async () => {
+    if (!data) return
+    const sound = data.notifications.sound
+    if (!sound || sound === 'default') return
+    if (!confirm(`Remove custom sound "${sound}"?`)) return
+    await mutate(
+      `/api/settings/notifications/sound/${encodeURIComponent(sound)}`,
+      'DELETE',
+      undefined,
+      'Custom sound removed.',
+    )
   }
 
   const saveImageLimits = async () => {
@@ -289,44 +344,6 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
 
   const builtinKeys = data.keys.filter(k => k.scope === 'builtin')
   const customKeys = data.keys.filter(k => k.scope === 'custom')
-
-  const setupGuide = (
-    <>
-      <div>
-        <p className="text-xs font-medium uppercase tracking-widest text-text-muted">Windows (Docker Desktop)</p>
-        <ol className="mt-1 list-decimal space-y-1 pl-5">
-          <li>Install <span className="text-text-primary">Docker Desktop</span> and start it (WSL 2 backend is fine).</li>
-          <li>
-            In PowerShell or CMD:
-            <code className="mt-1 block overflow-x-auto rounded border border-border bg-surface-900 px-2 py-1 font-mono text-[11px]">
-              docker run -d --name keyrouter-searxng -p 8888:8080 --restart=always searxng/searxng:latest
-            </code>
-          </li>
-          <li>Make sure Docker shows the container as running, then save <code className="font-mono text-xs">http://127.0.0.1:8888</code> above.</li>
-          <li>If port 8888 is taken, change the left side (e.g. <code className="font-mono text-xs">-p 8899:8080</code>) and save the matching URL.</li>
-        </ol>
-      </div>
-
-      <div>
-        <p className="text-xs font-medium uppercase tracking-widest text-text-muted">Linux (Podman or Docker)</p>
-        <code className="mt-1 block overflow-x-auto rounded border border-border bg-surface-900 px-2 py-1 font-mono text-[11px]">
-          podman run -d --name keyrouter-searxng -p 8888:8080 --restart=always docker.io/searxng/searxng:latest
-        </code>
-        <p className="mt-1">
-          Prefer a native install or another platform? Follow the{' '}
-          <a
-            href="https://docs.searxng.org/admin/installation-searxng.html#installation-basic"
-            target="_blank"
-            rel="noreferrer"
-            className="text-brand underline-offset-2 hover:underline"
-          >
-            official SearXNG installation guide
-          </a>
-          . Then save the URL above.
-        </p>
-      </div>
-    </>
-  )
 
   const renderKeyRow = (key: KeyRow) => {
     const draftKey = `${key.scope}:${key.id}`
@@ -514,6 +531,23 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
             <strong className="font-medium text-text-secondary">Unlimited</strong> turns the cap off. Otherwise upstream calls over the limit wait for the 60-second window to free a slot, then are released; a request waiting longer than the max wait fails with 429.
           </p>
 
+          <div>
+            <label className={labelCls}>Codex context window (tokens)</label>
+            <input
+              type="number"
+              min={0}
+              max={10000000}
+              step={1000}
+              value={(runtime ?? data.runtime).codex_context_window ?? 0}
+              onChange={e => patchRuntime({ codex_context_window: Number(e.target.value) || 0 })}
+              className={inputCls}
+              placeholder="0 = leave to Codex"
+            />
+            <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+              Written to <code className="font-mono">~/.codex/config.toml</code> as <code className="font-mono">model_context_window</code> when Codex is set up or this setting is saved. Codex uses it to decide when to compact; 0 leaves Codex's own value alone.
+            </p>
+          </div>
+
           <div className="flex justify-end">
             <button
               onClick={saveRuntime}
@@ -523,6 +557,82 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
               Save
             </button>
           </div>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Notifications</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Play a loud chime when a Codex or Claude Code turn finishes with a final reply (no tool call).
+            Custom sounds live in <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">.key-router/notifications/</code>.
+          </p>
+        </div>
+        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
+            <span>
+              <span className="text-sm text-text-primary">Sound notification when an agent finishes</span>
+              <span className="mt-0.5 block text-[11px] leading-relaxed text-text-muted">
+                Triggers only when the response has no tool call, so shell/tool loops do not beep. Enabled by default; the default chime is loud.
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={data.notifications.enabled}
+              onChange={e => saveNotifications({ enabled: e.target.checked })}
+              disabled={busy !== null}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
+            />
+          </label>
+
+          <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+            <div>
+              <label className={labelCls}>Sound</label>
+              <select
+                value={data.notifications.sound}
+                onChange={e => saveNotifications({ sound: e.target.value })}
+                disabled={busy !== null}
+                className={inputCls}
+              >
+                {data.notifications.sounds.map(s => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}{s.builtin ? ' (default)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={testNotificationSound}
+                disabled={busy !== null}
+                className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-secondary transition-colors hover:text-brand disabled:opacity-40"
+              >Play test</button>
+              <label className={`inline-flex h-9 cursor-pointer items-center rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted ${busy !== null ? 'pointer-events-none opacity-40' : ''}`}>
+                Upload sound
+                <input
+                  type="file"
+                  accept=".wav,.mp3,.ogg,.flac,audio/*"
+                  className="hidden"
+                  onChange={e => {
+                    const file = e.target.files?.[0]
+                    if (file) uploadNotificationSound(file)
+                    e.target.value = ''
+                  }}
+                />
+              </label>
+              {data.notifications.sound !== 'default' && (
+                <button
+                  onClick={deleteNotificationSound}
+                  disabled={busy !== null}
+                  className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-muted transition-colors hover:text-danger disabled:opacity-40"
+                >Delete</button>
+              )}
+            </div>
+          </div>
+          <p className="text-[11px] leading-relaxed text-text-muted">
+            Upload wav, mp3, ogg or flac (max 2 MiB). Playback uses paplay / pw-play / ffplay / mpv / aplay on Linux,
+            afplay on macOS, winsound on Windows.
+          </p>
         </div>
       </div>
 
@@ -707,34 +817,32 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           <div>
             <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Web search</h2>
             <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
-              The model's <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">web_search_xng</code> tool
-              is served by your own SearXNG instance — no third-party search API and no key.
+              Built-in web search — no API key and no extra container. The proxy queries Bing RSS with a Bing HTML fallback and exposes a{' '}
+              <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">web_search</code> tool.
+              Claude Code's own <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">WebSearch</code> side
+              query is answered directly from the same backend.
             </p>
           </div>
           {(() => {
             const status = searchStatus
-            const state = !data.web_search.searxng_url
-              ? { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Not configured' }
-              : searchProbing
-                ? { dot: 'bg-accent animate-pulse', cls: 'border-border bg-surface-850 text-text-muted', label: 'Checking…' }
-                : status?.ok
-                  ? { dot: 'bg-success', cls: 'border-success/30 bg-success/10 text-success', label: 'Online' }
-                  : status
-                    ? { dot: 'bg-danger', cls: 'border-danger/30 bg-danger/10 text-danger', label: 'Offline' }
-                    : { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Configured' }
+            const state = searchProbing
+              ? { dot: 'bg-accent animate-pulse', cls: 'border-border bg-surface-850 text-text-muted', label: 'Checking…' }
+              : status?.ok
+                ? { dot: 'bg-success', cls: 'border-success/30 bg-success/10 text-success', label: 'Online' }
+                : status
+                  ? { dot: 'bg-danger', cls: 'border-danger/30 bg-danger/10 text-danger', label: 'Offline' }
+                  : { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Ready' }
             return (
               <div className="flex items-center gap-2">
                 <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${state.cls}`}>
                   <span className={`h-1.5 w-1.5 rounded-full ${state.dot}`} />
                   {state.label}
                 </span>
-                {data.web_search.searxng_url && (
-                  <button
-                    onClick={probeSearch}
-                    disabled={searchProbing}
-                    className="h-7 rounded-full border border-border bg-surface-850 px-3 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:opacity-40"
-                  >Test</button>
-                )}
+                <button
+                  onClick={probeSearch}
+                  disabled={searchProbing}
+                  className="h-7 rounded-full border border-border bg-surface-850 px-3 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:opacity-40"
+                >Test</button>
               </div>
             )
           })()}
@@ -748,66 +856,20 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           }`}>
             {searchStatus.ok ? (
               <>
-                SearXNG answered in {searchStatus.latency_ms} ms with {searchStatus.results} usable result(s)
-                {searchStatus.dropped > 0 && (
-                  <span className="text-text-muted"> · {searchStatus.dropped} dropped for a relative URL</span>
-                )}
-                .
+                Search answered in {searchStatus.latency_ms} ms with {searchStatus.results} result(s)
+                {searchStatus.backend && <span className="text-text-muted"> via {searchStatus.backend}</span>}.
               </>
             ) : (
-              <>
-                {searchStatus.error || 'The instance did not answer.'}
-                {searchStatus.dropped > 0 && (
-                  <span className="mt-1 block text-text-muted">
-                    {searchStatus.dropped} result(s) had a relative URL (http:///go/v1/…). That means an engine in the
-                    SearXNG settings is missing its <code className="font-mono">base_url</code>.
-                  </span>
-                )}
-              </>
+              <>{searchStatus.error || 'The search backends did not answer.'}</>
             )}
           </div>
         )}
 
-        {(runtimeDraft ?? data.runtime).stream_mode === 'stream' && data.web_search.searxng_url && (
-          <div className="mb-3 rounded-xl border border-warning/30 bg-warning/10 px-4 py-2 text-xs leading-relaxed text-warning">
-            Stream mode is on, so the proxy does not offer <code className="font-mono">web_search_xng</code> —
-            the in-process search loop needs the buffered stream. Switch Runtime → Stream mode to
-            <strong className="font-medium"> Buffered + retry</strong> to use web search.
-          </div>
-        )}
-
-        <div className="grid gap-3 rounded-xl border border-border bg-surface-850 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] lg:items-end">
-          <div className="min-w-0">
-            <label className={labelCls}>SearXNG URL</label>
-            <p className="font-mono text-[11px] text-text-muted break-all">Base URL, e.g. http://127.0.0.1:8888</p>
-          </div>
-          <input
-            value={webSearchDraft ?? data.web_search.searxng_url}
-            onChange={e => setWebSearchDraft(e.target.value)}
-            placeholder="http://127.0.0.1:8888"
-            autoComplete="off"
-            className={inputCls}
-          />
-          <div className="flex items-center gap-2">
-            <button onClick={saveWebSearch} disabled={busy !== null || !(webSearchDraft ?? data.web_search.searxng_url).trim()} className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40">Save</button>
-            <button onClick={resetWebSearch} disabled={busy !== null || !data.web_search.searxng_url} className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-muted transition-colors hover:text-danger disabled:cursor-not-allowed disabled:opacity-40">Remove</button>
-          </div>
-        </div>
-
-        {data.web_search.searxng_url ? (
-          <details className="mt-3 rounded-xl border border-border bg-surface-850 px-4 py-3 text-sm leading-relaxed text-text-secondary">
-            <summary className="cursor-pointer text-xs font-medium uppercase tracking-widest text-text-muted">Setup instructions</summary>
-            <div className="mt-3 space-y-3">{setupGuide}</div>
-          </details>
-        ) : (
-          <div className="mt-3 space-y-3 rounded-xl border border-dashed border-border bg-surface-850 px-4 py-3 text-sm leading-relaxed text-text-secondary">
-            <p className="font-medium text-text-primary">
-              SearXNG is not running yet — <code className="font-mono text-xs">web_search_xng</code> stays off until you add a URL.
-            </p>
-            {setupGuide}
-            <p className="text-xs text-text-muted">
-              The URL applies on the next request — no restart. Remove it to switch the tool off.
-            </p>
+        {(runtimeDraft ?? data.runtime).stream_mode === 'stream' && (
+          <div className="rounded-xl border border-warning/30 bg-warning/10 px-4 py-2 text-xs leading-relaxed text-warning">
+            Stream mode is on: Claude Code's <code className="font-mono">WebSearch</code> still works, but Codex's proxy-side{' '}
+            <code className="font-mono">web_search</code> tool needs <strong className="font-medium">Buffered + retry</strong> because it
+            re-calls the model after searching.
           </div>
         )}
       </div>

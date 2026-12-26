@@ -2,7 +2,7 @@ import json
 import time
 import httpx
 from typing import AsyncIterator, Dict, Any
-from provider.base import BaseProvider
+from provider.base import BaseProvider, anthropic_wire_body
 from provider.openai_base import OpenAIBaseProvider
 from config.secrets import get_builtin_key, get_builtin_base_url
 from models.anthropic import AnthropicRequest, AnthropicResponse
@@ -170,7 +170,7 @@ class OpenRouterAnthropicProvider(BaseProvider):
             body["max_tokens"] = needed
 
     async def translate_request(self, anthropic_request: AnthropicRequest) -> Dict[str, Any]:
-        body = anthropic_request.model_dump(exclude_none=True)
+        body = anthropic_wire_body(anthropic_request)
         body.pop("extra_body", None)
         body["model"] = self.target_model
         self._sanitize_tools(body)

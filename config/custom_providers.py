@@ -7,7 +7,7 @@ from typing import Dict, Any
 from config.secrets import get_custom_key, mask_secret
 
 ID_RE = re.compile(r"^[a-z0-9_-]{2,32}$")
-BUILTIN_IDS = {"openrouter", "deepseekplatform", "googleaistudio"}
+BUILTIN_IDS = {"openrouter", "deepseekplatform", "googleaistudio", "commandcode"}
 
 def _get_config_path() -> str:
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

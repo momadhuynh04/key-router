@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from config.logging import log_warn
 from config.model_map import model_mapper
 from config.recent_dirs import add_recent_dir, load_recent_dirs
+from config.runtime_settings import get_runtime
 from config.codex_config import setup_codex_config, persist_codex_env_var, get_codex_config_path, DEFAULT_BASE_URL as CODEX_BASE_URL
 import proxy.server_helpers as _helpers
 from proxy.server_helpers import (
@@ -104,7 +105,7 @@ async def ide_setup(request: IDESetupRequest):
     results = []
     claude_changed = _setup_claude_env()
     results.append({"target": "claude_settings", "configured": claude_changed})
-    codex_changed = setup_codex_config()
+    codex_changed = setup_codex_config(context_window=get_runtime()["codex_context_window"])
     persist_codex_env_var()
     results.append({"target": "codex_config", "configured": codex_changed})
     import proxy.server as _srv2
@@ -151,9 +152,12 @@ async def get_available_models():
     global cached_available_models
     if cached_available_models:
         return cached_available_models
+    from provider.commandcode.adapter import FALLBACK_MODELS as COMMANDCODE_FALLBACK_MODELS
+
     models_data = {
         "openrouter": [],
-        "deepseekplatform": ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"]
+        "deepseekplatform": ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"],
+        "commandcode": list(COMMANDCODE_FALLBACK_MODELS),
     }
     from config.secrets import get_builtin_key, get_builtin_base_url
     try:
@@ -202,6 +206,27 @@ async def get_available_models():
     except Exception as e:
         log_warn(f"Error fetching Google models: {e}")
         models_data.setdefault("googleaistudio", ["gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.5-flash"])
+    try:
+        commandcode_key = get_builtin_key("commandcode")
+        commandcode_base = get_builtin_base_url("commandcode").rstrip("/")
+        if commandcode_key:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    f"{commandcode_base}/models",
+                    headers={"Authorization": f"Bearer {commandcode_key}"},
+                    timeout=5.0,
+                )
+                if resp.status_code == 200:
+                    ids = [
+                        m["id"]
+                        for m in resp.json().get("data", [])
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    if ids:
+                        models_data["commandcode"] = sorted(set(ids))
+    except Exception as e:
+        log_warn(f"Error fetching Command Code models: {e}")
+        models_data["commandcode"] = list(COMMANDCODE_FALLBACK_MODELS)
     try:
         from config.custom_providers import load_custom_providers as _load_cp
         for _pid, _spec in _load_cp().items():
@@ -311,6 +336,16 @@ async def fetch_custom_provider_models(provider_id: str):
 @router.post("/api/models")
 async def update_model(request: ModelMappingRequest):
     model_mapper.set_mapping(request.source_model, request.target)
+    try:
+        from config.codex_config import codex_configured, sync_codex_model_catalog
+        if codex_configured():
+            sync_codex_model_catalog()
+    except Exception as e:
+        log_warn(f"[!] Could not refresh Codex model catalog: {e}")
+    try:
+        _helpers.sync_claude_model_display()
+    except Exception as e:
+        log_warn(f"[!] Could not refresh Claude Code model label: {e}")
     return {"status": "success", "mappings": model_mapper.get_all()}
 
 
@@ -369,7 +404,10 @@ async def codex_detect():
 @router.post("/api/codex-setup")
 async def codex_setup(request: CodexSetupRequest | None = None):
     base_url = (request.base_url if request and request.base_url else CODEX_BASE_URL)
-    changed = setup_codex_config(base_url=base_url)
+    changed = setup_codex_config(
+        base_url=base_url,
+        context_window=get_runtime()["codex_context_window"],
+    )
     persisted = persist_codex_env_var()
     return {
         "status": "success",

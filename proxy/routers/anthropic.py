@@ -1,16 +1,19 @@
 import asyncio
 import httpx
 import json
+from typing import Optional
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from config.logging import logger, log_error, log_warn
 from config.runtime_settings import get_runtime
+from config import notifications
 from models.anthropic import AnthropicRequest
 from models.events import SSEEvent
 from proxy.rate_limit import RateLimitError, rate_limited
 from proxy.router import provider_router
-from proxy import websearch, image_context
-from proxy.errors import anthropic_error
+from proxy import websearch, image_context, turn_detection
+from proxy.context_recovery import call_with_context_recovery, stream_with_context_recovery
+from proxy.errors import anthropic_error, extract_upstream_error, is_context_length_error
 from proxy.retry import AGENTIC_RETRY_ATTEMPTS
 from proxy.responses_ingress import has_native_tool_call, stream_text, looks_like_action_narration, AGENTIC_NUDGE, _is_garbled
 
@@ -20,6 +23,39 @@ router = APIRouter()
 def _short_preview(text: str, n: int = 120) -> str:
     t = text.strip().replace("\n", " ")
     return (t[:n] + "…") if len(t) > n else t
+
+
+def _anthropic_error_info(exc: Exception) -> tuple[int, str, str]:
+    if isinstance(exc, RateLimitError):
+        return 429, str(exc), "rate_limit_error"
+    info = extract_upstream_error(exc)
+    if is_context_length_error(info.message) or info.code == "context_length_exceeded":
+        info.code = "context_length_exceeded"
+        info.error_type = "invalid_request_error"
+        info.status = 400
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status = exc.response.status_code
+        message = info.message
+        if not message:
+            try:
+                detail = exc.response.text[:2000]
+            except Exception:
+                detail = str(exc)
+            message = f"Provider API Error {status}: {detail}"
+        return status, message[:2000], info.error_type or "api_error"
+    return info.status or 500, (info.message or str(exc))[:2000], info.error_type or "api_error"
+
+
+def _anthropic_stream_error(exc: Exception) -> str:
+    _, message, error_type = _anthropic_error_info(exc)
+    return (
+        "event: error\ndata: "
+        + json.dumps({
+            "type": "error",
+            "error": {"type": error_type, "message": message},
+        })
+        + "\n\n"
+    )
 
 
 def _fold_system_messages(request: AnthropicRequest) -> None:
@@ -118,36 +154,14 @@ def _drop_redacted_content(content: list) -> list:
 # text-only summary, so the agentic retry must not treat it as a stalled agent turn —
 # retrying a 4 MB summarization request three times starves the client (it aborts a
 # stream that sends no bytes for 5 minutes).
-_COMPACTION_MARKERS = (
-    "Respond with TEXT ONLY. Do NOT call any tools",
-    "create a detailed summary of the conversation so far",
-)
-
-
-def _last_user_text(request: AnthropicRequest) -> str:
-    for message in reversed(request.messages or []):
-        if message.role != "user":
-            continue
-        content = message.content
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "\n".join(
-                block.get("text", "") for block in content if isinstance(block, dict)
-            )
-        return ""
-    return ""
-
-
 def _is_compaction_request(request: AnthropicRequest) -> bool:
-    text = _last_user_text(request)
-    return any(marker in text for marker in _COMPACTION_MARKERS)
+    return turn_detection.is_compaction_request(request)
 
 
 STREAM_KEEPALIVE_SECONDS = 15.0
 
 
-async def _collect_attempt(provider, body, buf: list, state: dict):
+async def _collect_attempt(provider, anthropic_request, buf: list, state: dict):
     """Collect one upstream attempt into `buf`, yielding SSE pings while it runs.
 
     The proxy buffers a turn so it can retry, which means the client sees zero bytes
@@ -158,7 +172,7 @@ async def _collect_attempt(provider, body, buf: list, state: dict):
 
     async def _produce():
         try:
-            async for event in provider.stream(body):
+            async for event in stream_with_context_recovery(provider, anthropic_request):
                 await queue.put(("event", event))
         except Exception as exc:
             await queue.put(("error", exc))
@@ -204,12 +218,19 @@ async def _await_with_pings(coro, holder: dict):
             task.cancel()
 
 
-async def _forward_stream(events):
+async def _forward_stream(events, tracker: Optional[dict] = None):
     """Forward an upstream stream chunk by chunk, dropping redacted_thinking blocks."""
     dropped: set[int] = set()
     async for event in events:
         data = event.data
         event_type = data.get("type")
+        if tracker is not None:
+            if event_type == "content_block_start" and data.get("content_block", {}).get("type") == "tool_use":
+                tracker["has_tool"] = True
+            elif event_type == "message_delta":
+                stop_reason = data.get("delta", {}).get("stop_reason")
+                if stop_reason:
+                    tracker["stop_reason"] = stop_reason
         if event_type == "content_block_start":
             index = data.get("index", 0)
             if data.get("content_block", {}).get("type") in _DROPPED_BLOCK_TYPES:
@@ -229,19 +250,35 @@ async def _forward_stream(events):
 @router.post("/v1/messages")
 async def handle_messages(request: AnthropicRequest):
     logger.info(f"[🚀] Received request from Claude Code for model: {request.model} (tools={len(request.tools or [])} max_tokens={request.max_tokens} stream={request.stream})")
+    side_query = websearch.claude_side_query(request)
+    if side_query is not None:
+        query, allowed, blocked = side_query
+        results = await websearch.search(
+            query, allowed_domains=allowed, blocked_domains=blocked
+        )
+        logger.info(f"[🌐] Claude Code WebSearch side query {query!r} → {len(results)} result(s)")
+        if request.stream:
+            events = websearch.claude_side_query_events(request.model, query, results)
+
+            async def side_query_stream():
+                for event in events:
+                    yield event.format()
+
+            return StreamingResponse(side_query_stream(), media_type="text/event-stream")
+        payload = websearch.claude_side_query_response(request.model, query, results)
+        return payload.model_dump(exclude_none=True)
     _fold_system_messages(request)
     _strip_thinking_display(request)
     image_context.prune(request)
     compaction = _is_compaction_request(request)
+    notify_ok = turn_detection.should_notify(request)
     stream_mode = get_runtime()["stream_mode"]
     passthrough = compaction or stream_mode == "stream"
-    # The in-process web_search loop needs the buffered stream, so it is off in passthrough.
-    if not passthrough:
-        websearch.enable(request, always=True)
+    if not compaction:
+        websearch.enable(request, always=bool(request.tools))
     try:
         provider = rate_limited(provider_router.get_provider_for_anthropic(request.model))
         anthropic_req = request
-        provider_request_body = await provider.translate_request(anthropic_req)
         is_agentic = bool(anthropic_req.tools) and not passthrough
         if compaction:
             logger.info("[📄] Compaction/summarize request — streaming through without agentic retry")
@@ -257,22 +294,30 @@ async def handle_messages(request: AnthropicRequest):
 
         if request.stream:
             async def event_generator():
-                nonlocal provider_request_body, anthropic_req
+                nonlocal anthropic_req
                 if passthrough:
+                    tracker: dict = {"has_tool": False, "stop_reason": None}
+                    succeeded = False
                     try:
-                        async for chunk in _forward_stream(provider.stream(provider_request_body)):
+                        source = (
+                            websearch.stream_with_search(provider, anthropic_req)
+                            if getattr(anthropic_req, "web_search", False)
+                            else stream_with_context_recovery(provider, anthropic_req)
+                        )
+                        async for chunk in _forward_stream(source, tracker):
                             yield chunk
-                    except RateLimitError as e:
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "rate_limit_error", "message": {json.dumps(str(e))}}}}}\n\n'
-                    except httpx.HTTPStatusError as e:
-                        error_detail = e.response.text if hasattr(e, 'response') else str(e)
-                        error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
-                        log_error(error_msg)
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
+                        succeeded = True
                     except Exception as e:
-                        error_msg = str(e)[:2000]
-                        log_error(error_msg)
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
+                        log_error(_anthropic_error_info(e)[1])
+                        yield _anthropic_stream_error(e)
+                    if (
+                        succeeded
+                        and notify_ok
+                        and not compaction
+                        and not tracker["has_tool"]
+                        and tracker["stop_reason"] not in ("tool_use", "max_tokens")
+                    ):
+                        notifications.notify_agent_done("claude-code")
                     return
                 base_max = anthropic_req.max_tokens
                 for attempt in range(AGENTIC_RETRY_ATTEMPTS):
@@ -282,7 +327,13 @@ async def handle_messages(request: AnthropicRequest):
                         if getattr(anthropic_req, "web_search", False):
                             holder: dict = {}
                             async for chunk in _await_with_pings(
-                                websearch.run_stream(provider, anthropic_req, provider_request_body),
+                                call_with_context_recovery(
+                                    provider,
+                                    anthropic_req,
+                                    call=lambda body: websearch.run_stream(
+                                        provider, anthropic_req, body
+                                    ),
+                                ),
                                 holder,
                             ):
                                 yield chunk
@@ -295,23 +346,13 @@ async def handle_messages(request: AnthropicRequest):
                         else:
                             state = {"truncated": False}
                             async for chunk in _collect_attempt(
-                                provider, provider_request_body, buf, state
+                                provider, anthropic_req, buf, state
                             ):
                                 yield chunk
                             truncated = state["truncated"]
-                    except RateLimitError as e:
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "rate_limit_error", "message": {json.dumps(str(e))}}}}}\n\n'
-                        return
-                    except httpx.HTTPStatusError as e:
-                        error_detail = e.response.text if hasattr(e, 'response') else str(e)
-                        error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
-                        log_error(error_msg)
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
-                        return
                     except Exception as e:
-                        error_msg = str(e)[:2000]
-                        log_error(error_msg)
-                        yield f'event: error\ndata: {{"type": "error", "error": {{"type": "api_error", "message": {json.dumps(error_msg)}}}}}\n\n'
+                        log_error(_anthropic_error_info(e)[1])
+                        yield _anthropic_stream_error(e)
                         return
 
                     buf = _strip_redacted_blocks(buf)
@@ -334,6 +375,8 @@ async def handle_messages(request: AnthropicRequest):
                             logger.info(f"[📝] Claude Code stop={_short_preview(text)!r} (no tool, will NOT retry)")
                         for ev in buf:
                             yield ev.format()
+                        if notify_ok and not compaction and not has_tool and not truncated and not premature:
+                            notifications.notify_agent_done("claude-code")
                         return
                     if garbled:
                         reason = "garbled without tool call"
@@ -354,7 +397,6 @@ async def handle_messages(request: AnthropicRequest):
                         anthropic_req.system.append({"type": "text", "text": AGENTIC_NUDGE})
                     else:
                         anthropic_req.system = ((anthropic_req.system or "") + "\n\n" + AGENTIC_NUDGE).strip()
-                    provider_request_body = await provider.translate_request(anthropic_req)
 
             return StreamingResponse(event_generator(), media_type="text/event-stream")
         else:
@@ -362,11 +404,15 @@ async def handle_messages(request: AnthropicRequest):
             base_max_ns = anthropic_req.max_tokens
             for attempt in range(AGENTIC_RETRY_ATTEMPTS):
                 if getattr(anthropic_req, "web_search", False):
-                    response = await websearch.run_generate(
-                        provider, anthropic_req, provider_request_body
+                    response = await call_with_context_recovery(
+                        provider,
+                        anthropic_req,
+                        call=lambda body: websearch.run_generate(
+                            provider, anthropic_req, body
+                        ),
                     )
                 else:
-                    response = await provider.generate(provider_request_body)
+                    response = await call_with_context_recovery(provider, anthropic_req)
                 has_tool = any(b.get("type") == "tool_use" for b in response.content)
                 text = response_text(response)
                 truncated = response.stop_reason == "max_tokens"
@@ -383,6 +429,8 @@ async def handle_messages(request: AnthropicRequest):
                     payload["content"] = _drop_redacted_content(payload.get("content", []))
                     if not payload["content"]:
                         payload["content"] = [{"type": "text", "text": ""}]
+                    if notify_ok and not compaction and not has_tool and not truncated:
+                        notifications.notify_agent_done("claude-code")
                     return payload
                 if truncated:
                     nxt = (getattr(anthropic_req, "_retry_max_tokens", None) or base_max_ns or 4096) * 2
@@ -398,17 +446,11 @@ async def handle_messages(request: AnthropicRequest):
                     anthropic_req.system.append({"type": "text", "text": AGENTIC_NUDGE})
                 else:
                     anthropic_req.system = ((anthropic_req.system or "") + "\n\n" + AGENTIC_NUDGE).strip()
-                provider_request_body = await provider.translate_request(anthropic_req)
 
-    except RateLimitError as e:
-        return anthropic_error(429, str(e))
-    except httpx.HTTPStatusError as e:
-        error_detail = e.response.text if hasattr(e, 'response') else str(e)
-        error_msg = f"Provider API Error {e.response.status_code}: {error_detail[:2000]}"
-        log_error(error_msg)
-        return anthropic_error(e.response.status_code, error_msg)
     except Exception as e:
-        return anthropic_error(500, str(e)[:2000])
+        status, message, error_type = _anthropic_error_info(e)
+        log_error(message)
+        return anthropic_error(status, message, error_type)
 
 
 @router.post("/v1/messages/count_tokens")

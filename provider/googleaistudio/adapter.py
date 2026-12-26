@@ -7,6 +7,7 @@ from provider.base import BaseProvider
 from models.anthropic import AnthropicRequest, AnthropicResponse, AnthropicUsage
 from models.events import SSEEvent
 from proxy.image_utils import anthropic_block_to_gemini_part
+from proxy.token_estimate import estimate_gemini_tokens
 from config.secrets import get_builtin_key, get_builtin_base_url
 from config.logging import log_warn
 
@@ -329,6 +330,8 @@ class GoogleAIStudioProvider(BaseProvider):
         anth_usage = AnthropicUsage(
             input_tokens=usage.get("promptTokenCount", 0),
             output_tokens=usage.get("candidatesTokenCount", 0),
+            cache_read_input_tokens=usage.get("cachedContentTokenCount", 0) or 0,
+            reasoning_tokens=usage.get("thoughtsTokenCount", 0) or 0,
         )
 
         return AnthropicResponse(
@@ -362,6 +365,17 @@ class GoogleAIStudioProvider(BaseProvider):
             resp.raise_for_status()
             return await self.translate_response(resp.json())
 
+    def _message_start_event(self, msg_id: str, estimated_input_tokens: int) -> SSEEvent:
+        return SSEEvent(event="message_start", data={
+            "type": "message_start",
+            "message": {
+                "id": msg_id, "type": "message", "role": "assistant",
+                "content": [], "model": self.target_model,
+                "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": estimated_input_tokens, "output_tokens": 0},
+            }
+        })
+
     async def stream(self, request_body: Dict[str, Any]) -> AsyncIterator[SSEEvent]:
         if not self.api_key:
             self.api_key = get_builtin_key("google")
@@ -369,24 +383,17 @@ class GoogleAIStudioProvider(BaseProvider):
             raise ValueError("Missing Google API key for googleaistudio provider — add it in Settings")
 
         msg_id = f"msg_{uuid.uuid4().hex}"
-        yield SSEEvent(event="message_start", data={
-            "type": "message_start",
-            "message": {
-                "id": msg_id, "type": "message", "role": "assistant",
-                "content": [], "model": self.target_model,
-                "stop_reason": None, "stop_sequence": None,
-                "usage": {"input_tokens": 0, "output_tokens": 0},
-            }
-        })
-
+        estimated_input_tokens = estimate_gemini_tokens(request_body)
         text_open = False
         tool_blocks: Dict[int, Dict[str, Any]] = {}
         block_index = 0
         pending_text = ""
         upstream_finish: Optional[str] = None
         upstream_usage: Dict[str, Any] = {}
+        upstream_error: Optional[str] = None
         seen_data = False
         all_tool_calls: List[Dict[str, Any]] = []
+        started = False
 
         url = self._url("streamGenerateContent") + "?alt=sse"
 
@@ -414,6 +421,15 @@ class GoogleAIStudioProvider(BaseProvider):
                     except json.JSONDecodeError:
                         continue
 
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        error = chunk["error"]
+                        if isinstance(error, dict):
+                            upstream_error = str(error.get("message") or error)
+                        else:
+                            upstream_error = str(error)
+                        log_warn(f"[⚠️] Gemini sent an error inside the SSE stream: {upstream_error[:300]}")
+                        break
+
                     candidates = chunk.get("candidates") or []
                     if chunk.get("usageMetadata"):
                         upstream_usage = chunk["usageMetadata"]
@@ -432,6 +448,9 @@ class GoogleAIStudioProvider(BaseProvider):
                     parts = content.get("parts") or []
                     for part in parts:
                         if "text" in part and part["text"]:
+                            if not started:
+                                yield self._message_start_event(msg_id, estimated_input_tokens)
+                                started = True
                             text = part["text"]
                             if not text_open:
                                 yield SSEEvent(event="content_block_start", data={
@@ -445,6 +464,9 @@ class GoogleAIStudioProvider(BaseProvider):
                                 "delta": {"type": "text_delta", "text": text},
                             })
                         elif "functionCall" in part:
+                            if not started:
+                                yield self._message_start_event(msg_id, estimated_input_tokens)
+                                started = True
                             if text_open:
                                 yield SSEEvent(event="content_block_stop", data={
                                     "type": "content_block_stop", "index": block_index,
@@ -477,6 +499,13 @@ class GoogleAIStudioProvider(BaseProvider):
                     if chunk.get("usageMetadata"):
                         upstream_usage = chunk["usageMetadata"]
 
+        if upstream_error:
+            raise RuntimeError(f"Upstream error: {upstream_error}")
+
+        if not started:
+            yield self._message_start_event(msg_id, estimated_input_tokens)
+            started = True
+
         if text_open:
             yield SSEEvent(event="content_block_stop", data={
                 "type": "content_block_stop", "index": block_index,
@@ -497,10 +526,21 @@ class GoogleAIStudioProvider(BaseProvider):
         if mapped == "max_tokens":
             log_warn(f"[⚠️] Gemini truncated MAX_TOKENS model={self.target_model}")
 
-        out_tokens = upstream_usage.get("candidatesTokenCount", 0) if upstream_usage else 0
+        in_tokens = int(upstream_usage.get("promptTokenCount", 0) or 0) if upstream_usage else 0
+        if not in_tokens:
+            in_tokens = estimated_input_tokens
+        out_tokens = int(upstream_usage.get("candidatesTokenCount", 0) or 0) if upstream_usage else 0
+        usage_delta: Dict[str, Any] = {"output_tokens": out_tokens, "input_tokens": in_tokens}
+        if upstream_usage:
+            cached = upstream_usage.get("cachedContentTokenCount")
+            thoughts = upstream_usage.get("thoughtsTokenCount")
+            if cached:
+                usage_delta["cache_read_input_tokens"] = int(cached)
+            if thoughts:
+                usage_delta["reasoning_tokens"] = int(thoughts)
         yield SSEEvent(event="message_delta", data={
             "type": "message_delta",
             "delta": {"stop_reason": mapped, "stop_sequence": None},
-            "usage": {"output_tokens": out_tokens},
+            "usage": usage_delta,
         })
         yield SSEEvent(event="message_stop", data={"type": "message_stop"})

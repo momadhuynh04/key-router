@@ -107,6 +107,42 @@ def test_setup_updates_changed_base_url(tmp_path):
         data = tomllib.load(f)
     assert data["model_providers"][KEY_ROUTER_PROVIDER_ID]["base_url"] == "http://127.0.0.1:9999/v1"
 
+def test_setup_writes_model_context_window(tmp_path):
+    path = tmp_path / "config.toml"
+    changed = setup_codex_config(config_path=str(path), context_window=128000)
+
+    assert changed is True
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    assert data["model_context_window"] == 128000
+
+
+def test_setup_leaves_user_context_window_when_unset(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("model_context_window = 200000\n", encoding="utf-8")
+
+    setup_codex_config(config_path=str(path))
+
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    assert data["model_context_window"] == 200000
+
+
+def test_sync_codex_context_window_updates_and_clears(tmp_path):
+    from config.codex_config import sync_codex_context_window
+
+    path = tmp_path / "config.toml"
+    setup_codex_config(config_path=str(path))
+
+    assert sync_codex_context_window(64000, config_path=str(path)) is True
+    with open(path, "rb") as f:
+        assert tomllib.load(f)["model_context_window"] == 64000
+
+    assert sync_codex_context_window(None, config_path=str(path), clear=True) is True
+    with open(path, "rb") as f:
+        assert "model_context_window" not in tomllib.load(f)
+
+
 def test_persist_env_var_writes_environment_d(tmp_path, monkeypatch):
     """On Linux the env var is persisted via environment.d for GUI apps."""
     import platform

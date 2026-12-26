@@ -8,11 +8,13 @@ DEFAULTS: Dict[str, Any] = {
     "stream_mode": "retry",
     "rate_limit_rpm": 0,
     "rate_limit_max_wait_sec": 120,
+    "codex_context_window": 0,
 }
 
 _LIMITS = {
     "rate_limit_rpm": (0, 100000),
     "rate_limit_max_wait_sec": (0, 3600),
+    "codex_context_window": (0, 10_000_000),
 }
 
 
@@ -81,6 +83,8 @@ def set_runtime(patch: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"{name} must be an integer")
         if not low <= value <= high:
             raise ValueError(f"{name} must be between {low} and {high}")
+        if name == "codex_context_window" and value != 0 and value < 1000:
+            raise ValueError("codex_context_window must be 0 (unset) or at least 1000")
         updates[name] = value
     data = _read_config()
     runtime = _coerce(data.get("runtime"))

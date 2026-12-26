@@ -13,6 +13,8 @@ def env(tmp_path, monkeypatch):
     secrets_path = tmp_path / "secrets.json"
     monkeypatch.setattr("config.custom_providers._get_config_path", lambda: str(config_path))
     monkeypatch.setattr("config.secrets._get_secrets_path", lambda: str(secrets_path))
+    monkeypatch.setattr("config.notifications._get_config_path", lambda: str(config_path))
+    monkeypatch.setattr("config.notifications._get_sound_dir", lambda: tmp_path / "sounds")
     invalidate_custom_providers_cache()
     yield
     invalidate_custom_providers_cache()
@@ -45,9 +47,11 @@ def test_get_settings_shape(client):
     data = client.get("/api/settings").json()
 
     assert data["secrets_path"] == "secrets.json"
-    assert {k["id"] for k in data["keys"] if k["scope"] == "builtin"} == {"openrouter", "deepseek", "google"}
+    assert {k["id"] for k in data["keys"] if k["scope"] == "builtin"} == {
+        "openrouter", "deepseek", "google", "commandcode",
+    }
     assert {b["id"] for b in data["base_urls"]} == {
-        "openrouter", "deepseek_anthropic", "deepseek_openai", "google",
+        "openrouter", "deepseek_anthropic", "deepseek_openai", "google", "commandcode",
     }
     assert all(k["source"] == "missing" for k in data["keys"] if k["scope"] == "builtin")
 
@@ -118,41 +122,29 @@ def test_base_url_validation(client):
     assert response.status_code == 400
 
 
-def test_web_search_roundtrip(client):
-    assert client.get("/api/settings").json()["web_search"] == {"searxng_url": ""}
-
-    response = client.put("/api/settings/web-search", json={"value": "http://127.0.0.1:8888/"})
-
-    assert response.status_code == 200
-    assert response.json()["web_search"]["searxng_url"] == "http://127.0.0.1:8888"
-
-    response = client.delete("/api/settings/web-search")
-
-    assert response.status_code == 200
-    assert response.json()["web_search"]["searxng_url"] == ""
-
-
-def test_web_search_url_validation(client):
-    assert client.put("/api/settings/web-search", json={"value": "not-a-url"}).status_code == 400
-    assert client.put("/api/settings/web-search", json={"value": "   "}).status_code == 400
+def test_web_search_is_builtin(client):
+    assert client.get("/api/settings").json()["web_search"] == {"provider": "builtin"}
 
 
 def test_runtime_settings_roundtrip(client, tmp_path, monkeypatch):
     monkeypatch.setattr(
         "config.runtime_settings._get_config_path", lambda: str(tmp_path / "runtime-config.json")
     )
+    monkeypatch.setattr("proxy.routers.settings.codex_configured", lambda: False)
 
     data = client.get("/api/settings").json()
     assert data["runtime"] == {
         "stream_mode": "retry",
         "rate_limit_rpm": 0,
         "rate_limit_max_wait_sec": 120,
+        "codex_context_window": 0,
     }
 
     response = client.put("/api/settings/runtime", json={
         "stream_mode": "stream",
         "rate_limit_rpm": 40,
         "rate_limit_max_wait_sec": 30,
+        "codex_context_window": 128000,
     })
 
     assert response.status_code == 200
@@ -160,6 +152,7 @@ def test_runtime_settings_roundtrip(client, tmp_path, monkeypatch):
         "stream_mode": "stream",
         "rate_limit_rpm": 40,
         "rate_limit_max_wait_sec": 30,
+        "codex_context_window": 128000,
     }
     assert client.get("/api/settings").json()["runtime"]["rate_limit_rpm"] == 40
 
@@ -177,6 +170,10 @@ def test_runtime_settings_validation(client, tmp_path, monkeypatch):
     }).status_code == 400
     assert client.put("/api/settings/runtime", json={
         "stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 99999,
+    }).status_code == 400
+    assert client.put("/api/settings/runtime", json={
+        "stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 0,
+        "codex_context_window": 500,
     }).status_code == 400
 
 

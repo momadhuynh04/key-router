@@ -2,7 +2,8 @@
 
 Authoritative guide for coding agents. Read this **before** exploring the repo; it is
 kept in sync with the code so a new session does not have to rediscover the architecture.
-`CLAUDE.md` imports this file.
+`CLAUDE.md` imports this file. The high-level architecture and module map are declared in
+[ARCHITECTURE.md](ARCHITECTURE.md); installation and feature setup live in [README.md](README.md).
 
 If something here contradicts the code, trust the code and update this file in the same change.
 
@@ -147,23 +148,28 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `tools_hub.py` | Tool domain: GitHub tarball install (safe extract), loopback port allocation, process spawn/stop with session token, `tool.json` env mapping. |
 | `process_utils.py` | Shared `kill_tree`, zombie-aware `pid_alive`, `reap`, detached `spawn_kwargs`, `tail_file`. |
 | `openai_ingress.py` | OpenAI Chat ↔ Anthropic translation, including image parts and OpenAI SSE chunks. |
-| `responses_ingress.py` | Responses ↔ Anthropic translation, typed Responses SSE, thinking ↔ `reasoning` items, tool unwrapping, text-imitating-tool-call rescue, narration/garbled detection. **Large, central file — touch carefully.** |
-| `server_helpers.py` | IDE definitions/detection, safe JSON merge of `~/.claude/settings.json` and IDE settings, terminal/IDE launching. |
-| `errors.py` | Anthropic/OpenAI/Responses error shapes. |
+| `responses_ingress.py` | Responses ↔ Anthropic translation, typed Responses SSE, thinking ↔ `reasoning` items, tool unwrapping (custom tools, namespaces, alias round-trip), text-imitating-tool-call rescue, narration/garbled detection, `response.incomplete` on truncation. **Large, central file — touch carefully.** |
+| `server_helpers.py` | IDE definitions/detection, safe JSON merge of `~/.claude/settings.json` (including the managed modelPicker label / `ANTHROPIC_MODEL` sync) and IDE settings, terminal/IDE launching. |
+| `errors.py` | Anthropic/OpenAI/Responses error shapes, shared context-length marker detection, upstream error normalization (`ErrorInfo`, `extract_upstream_error`, `responses_failed_payload`). |
+| `context_shrink.py` | Pairing-safe escalating shrink of the internal `AnthropicRequest` after a context error (old images → oversized `tool_result` text → oldest turn groups). |
+| `context_recovery.py` | Router-level retry wrappers (`call_with_context_recovery`, `stream_with_context_recovery`) used by every ingress/provider on context-length errors. |
+| `token_estimate.py` | Dependency-free prompt token estimates used as streaming usage fallback (OpenAI-compatible, Gemini, internal Anthropic request). |
 | `retry.py` | `AGENTIC_RETRY_ATTEMPTS = 3` and generic retry helpers (routers currently implement retry inline). |
 | `image_utils.py` | Internal image block conversions: data URL / `image_url` / `inlineData`. |
-| `image_context.py` | Per-request image budget: counts image blocks (incl. nested in `tool_result`) on the `AnthropicRequest` and prunes the oldest, keeping `keep_recent` and `cache_control`-marked images. Called by all three ingress routers before `translate_request`. |
-| `websearch.py` | `web_search_xng` tool: query → your SearXNG instance (`secrets.json` → Settings → Web search), plus the in-process tool loop both ingresses use, `probe()` for the dashboard status check and the absolute-URL filter. |
+| `image_context.py` | Per-request image budget: counts image blocks (incl. nested in `tool_result`) on the `AnthropicRequest` and prunes the oldest, keeping `keep_recent` and `cache_control`-marked images. Called by all three ingress routers before `translate_request`. Exposes `drop_all_but_newest` for context recovery. |
+| `websearch.py` | Built-in `web_search` tool: Bing RSS primary + Bing HTML fallback (no key, no SearXNG), in-process buffered loop (`run_stream`/`run_generate`) and streaming interceptor (`stream_with_search`), Claude Code `WebSearch` side-query synthetic response (`server_tool_use` + `web_search_tool_result`), domain filtering and `probe()` for the dashboard. |
+| `turn_detection.py` | Classifies an `AnthropicRequest` as a real agent turn vs auxiliary requests (Claude Code WebSearch/classifier side queries, compactions) and gates finish-sound notifications. |
 
 ### `provider/` — upstream adapters
 
 | File | Responsibility |
 | ---- | -------------- |
-| `base.py` | `BaseProvider` ABC: `translate_request`, `translate_response`, `stream`, `generate`, plus `web_search_tool` (server-side search a provider can offer). |
+| `base.py` | `BaseProvider` ABC: `translate_request`, `translate_response`, `stream`, `generate`, plus `web_search_tool` (server-side search a provider can offer). Also `anthropic_wire_body()` — serializes native `/v1/messages` bodies, stripping proxy-only extras and defaulting `max_tokens`. |
 | `openai_base.py` | Shared Anthropic↔OpenAI Chat translation, tool schema sanitizing, DeepSeek/thinking handling, streaming SSE. Most OpenAI-compatible providers inherit this. |
 | `openrouter/adapter.py` | `OpenRouterProvider` (OpenAI base) + `OpenRouterAnthropicProvider` (native `/v1/messages`). |
 | `deepseekplatform/adapter.py` | `DeepSeekAnthropicProvider` (native) + `DeepSeekOpenAIProvider`. |
 | `googleaistudio/adapter.py` | Gemini `generateContent`/`streamGenerateContent`, tool schema sanitizing, `thoughtSignature` cache. |
+| `commandcode/adapter.py` | Built-in `CommandCodeProvider(OpenAIBaseProvider)` (`commandcode` key/base URL); `FALLBACK_MODELS` when `/models` is unavailable. |
 | `custom/adapter.py` | `GenericOpenAIProvider` and `GenericAnthropicProvider` for user-defined providers. |
 | `CUSTOM_PROVIDER_GUIDE.md` | Guide for adding a provider in code. |
 
@@ -177,7 +183,10 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `tools.py` | Personal-tool registry: `.key-router/tools.json` (tracked catalog/source) + `.key-router/runtime.json` (gitignored pid/token/port), install/manifest validation (`tool.json`), tool/log paths. Installed code lives in the repo's `tools/<id>/` root (gitignored). |
 | `model_map.py` | `ModelMapper` singleton. Exact match → tier keyword → family fallback (`claude`, `codex`) → error. Consolidates legacy `opus`/`sonnet`/`haiku` into `claude` and rewrites `config.json` on load. |
 | `custom_providers.py` | Custom provider CRUD in `config.json`, one key per provider ID via `secrets.py`, key masking, `lru_cache` (invalidate after writes). |
-| `codex_config.py` | Merges `~/.codex/config.toml` (`wire_api = "responses"`, dummy `env_key`) and persists the env var per OS. |
+| `codex_config.py` | Merges `~/.codex/config.toml` (`wire_api = "responses"`, dummy `env_key`, managed `model_catalog_json`), optionally writes `model_context_window` from `runtime.codex_context_window`, syncs the model catalog, and persists the env var per OS. |
+| `codex_models.py` | Generates `~/.codex/key-router-models.json` (`{ "models": [...] }`) from `config.json::model_mappings` for Codex's `model_catalog_json`: route target `provider/model` becomes display name `model (kr-provider)`; cloned metadata/instructions come from `~/.codex/models_cache.json` with a built-in fallback. |
+| `notifications.py` | Turn-finish sound: `config.json::notifications` (`enabled`, `sound`), generated loud default WAV + uploaded sounds in `.key-router/notifications/`, cross-platform async playback with 0.75 s debounce (`notify_agent_done`). |
+| `provider_migrations.py` | Startup migration: folds a custom provider matching Command Code's base URL into the built-in `commandcode` provider (moves key, repoints routes, removes duplicate). Invoked from `cli/main.py::_serve()`. |
 | `skills.py` | Filesystem skills manager for Claude Code/Codex, global/project roots, `.disabled/` toggle, `npx skills@1.7.0 --copy`, `allowed_roots` fence. |
 | `recent_dirs.py` | Last 8 launch folders in `config.json`. |
 | `logging.py` | Shared `key-router` logger. Use `log_warn` / `log_error` / `logger.info`. |
@@ -245,7 +254,9 @@ thin platform wrappers.
 
 ### `test/`
 
-Flat pytest suite (~383 tests), no conftest. Typical pattern: `TestClient(proxy.server.app)`
+Flat pytest suite (~594 tests). `test/conftest.py` isolates `runtime` settings, the real
+`~/.codex/config.toml` / `~/.claude/settings.json` paths, and silences
+turn-finish sound playback. Typical pattern: `TestClient(proxy.server.app)`
 plus `patch('proxy.server.provider_router.get_provider')` / `AsyncMock` providers.
 Bridge tests use `pytest-asyncio`, `tmp_path`, and `monkeypatch`. The git tool keeps its own
 suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.path`, so the root
@@ -315,7 +326,7 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
 20. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
     not need the bridge process. Scenarios are `quick-check` (image, HTML, OS/languages, Markdown
     review), `web-search` (the agent must call `web_search`; the run is judged on the URLs it
-    cites, and the check is skipped when SearXNG is not configured) and `image-pruning` (the agent
+    cites, and the check is skipped only if built-in search is unavailable) and `image-pruning` (the agent
     reports the image limits from `/api/settings`; the run records `image_prune` for the delta and
     is judged against it). Workdirs are fenced by
     `agents.json::allowed_roots`; artifacts go to
@@ -339,29 +350,38 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     `.key-router/data/<id>/` (created on start) for persistent tool state. Stop must kill the process
     group **and** reap it — a stopped child is a zombie, and `kill(pid, 0)` still succeeds for zombies
     (handled in `proxy/process_utils.py`).
-21. **Web search runs inside the proxy.** Both ingresses always get it. `websearch.enable()` removes a
-    client-declared hosted search tool (and any `WebSearch` call the model emits — Claude Code's own
-    tool is permission-gated and would be denied) and adds a real `web_search_xng` function tool
-    (`web_search`/`websearch` are still intercepted as aliases);
-    `run_stream` / `run_generate` run the tool loop in-process (search → tool_result → re-call), so
-    the client only ever sees the final answer. The backend is a SearXNG instance whose URL is set in
-    Settings → Web search (`secrets.json::web_search.searxng_url`, read per search, so no restart).
-    `GET /api/settings/web-search/status` probes the instance for the dashboard; results whose URL
-    is not absolute (`http:///go/v1/…` from an engine without a `base_url`) are dropped.
-    There is no scraper fallback: without the URL the tool is not offered and a call reports it is
-    unconfigured. Three searches per turn; the tool is withdrawn after that.
-23. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`)
-    and the request rate limit (`rate_limit_rpm`, `rate_limit_max_wait_sec`) are read per
-    request, so the Settings tab applies without a restart. `"stream"` forwards the upstream
-    stream with no agentic retry and no in-process web search (compaction always streams
-    through). `proxy/rate_limit.py` wraps the provider at every ingress, so retries and
-    web-search re-calls count against the minute window; a call waiting longer than the max
-    wait fails with 429.
+21. **Web search runs inside the proxy and needs no SearXNG.** Both ingresses get a real
+    `web_search` function tool (`web_search_xng`/`websearch`/`WebSearch` stay intercepted as
+    aliases). The backend is built-in: Bing RSS with Bing HTML fallback, no API key and no
+    configuration; results are filtered by absolute URL and optional `allowed_domains` /
+    `blocked_domains`, and successful searches are cached. `websearch.enable()` strips a
+    client-declared hosted search tool and adds `web_search`; `run_stream` / `run_generate` handle
+    the buffered loop (search → tool_result → re-call), while `stream_with_search` handles
+    `stream_mode == "stream"` live: normal turns stream unchanged, a `web_search` tool block is
+    suppressed and the provider re-called into the same client message. Claude Code's built-in
+    `WebSearch` side query (system prompt "You run a web search for another Claude model") is
+    answered directly by `handle_messages` with synthetic `server_tool_use` +
+    `web_search_tool_result` blocks, so it works in both modes without a model round-trip.
+    `GET /api/settings/web-search/status` runs a real probe; `Settings → Web search` no longer
+    stores a SearXNG URL. Three searches per turn; the tool is withdrawn after that.
+23. **Runtime settings live in `config.json::runtime`.** `stream_mode` (`"retry"` | `"stream"`),
+    the request rate limit (`rate_limit_rpm`, `rate_limit_max_wait_sec`) and
+    `codex_context_window` (0 = leave Codex's own value) are read per request, so the Settings
+    tab applies without a restart. `codex_context_window` is synced into
+    `~/.codex/config.toml::model_context_window` and the generated Codex catalog (on Codex setup and on
+    save). `"stream"` forwards the upstream stream with no agentic retry (compaction always
+    streams through), but still intercepts `web_search` calls with `stream_with_search`.
+    `proxy/rate_limit.py` wraps the provider at every ingress, so retries and web-search
+    re-calls count against the minute window; a call waiting longer than the max wait fails
+    with 429.
 23. **Uninstall restores the client's own account.** `DELETE /api/settings/integrations/{claude-code|codex}`
     removes only what key-router wrote: `~/.claude/settings.json::env` entries whose base URL is
-    still the proxy (plus `claudeCode.disableLoginPrompt` in IDE settings), and in
-    `~/.codex/config.toml` the `model_provider = "key-router"` line and
-    `[model_providers.key-router]` table, then deletes the persisted `KEY_ROUTER_API_KEY`
+    still the proxy, the managed `ANTHROPIC_MODEL` value and `modelPicker` row (plus
+    `claudeCode.disableLoginPrompt` in IDE settings), and in
+    `~/.codex/config.toml` the `model_provider = "key-router"` line,
+    `[model_providers.key-router]` table, a `model_context_window` that still equals the
+    managed `runtime.codex_context_window` and a `model_catalog_json` pointing at key-router's
+    generated catalog (plus that file), then deletes the persisted `KEY_ROUTER_API_KEY`
     (environment.d / reg / launchctl). A user's own credentials and unrelated config keys are
     never touched.
 24. **An upstream error inside an SSE stream is an error, not truncation.** OpenAI-compatible
@@ -370,6 +390,73 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     routers forward it as `event: error`; never map them to `stop_reason="max_tokens"`, or
     Claude Code thinks its output-token limit was hit and auto-resumes until it prints a
     misleading "128000 output token maximum" error.
+25. **Streaming usage must never report `0` token input.** Codex/Claude Code decide when to
+    auto-compact from `usage.input_tokens`. OpenAI-compatible and Gemini streams send
+    `stream_options.include_usage` (dropping it and retrying once if a gateway rejects it),
+    report real/estimated `input_tokens` (plus `cache_read_input_tokens` / `reasoning_tokens`)
+    in `message_delta`, and delay `message_start` until HTTP status and the first real chunk are
+    known so an immediate in-stream error can still be recovered before any event is emitted.
+    Responses `response.completed.usage` must keep `input_tokens`/`output_tokens`/`total_tokens`
+    (Codex requires all three) and fill the details objects.
+26. **Context-length errors keep their code and shrink before surfacing.** `proxy/errors.py`
+    detects OpenAI/Anthropic/Gemini wording and normalizes the error to
+    `code: "context_length_exceeded"` (`response.failed` SSE or HTTP 400 JSON; Responses also sets
+    `type: "invalid_request_error"`, `param: "input"`). Codex only auto-compacts/retries on that
+    code — never rewrite it to `api_error`. Routers retry via `context_recovery` /
+    `context_shrink` (safe for `tool_use`/`tool_result` pairing) and must not apply the agentic
+    `AGENTIC_NUDGE` retry to a context overflow. Anthropic-native and Gemini adapters get the
+    same recovery through the router wrappers; `anthropic_wire_body()` strips proxy-only extras
+    (`tool_meta`, `web_search`, `reasoning_effort`, `parallel_tool_calls`, `response_format`)
+    and supplies a default `max_tokens` because Codex omits `max_output_tokens`.
+27. **Codex `custom exec` stays `exec_command` on the wire.** Code mode declares `custom exec`
+    (freeform JS); the proxy exposes it to upstreams as the `exec_command` function and must emit
+    the reply as a **bare** `function_call` named `exec_command` (no namespace). Mapping it back
+    to `exec` triggers Codex's `tool exec invoked with incompatible payload` and the synthetic
+    `aborted` tool output; other `custom` tools (`apply_patch`) round-trip as `custom_tool_call`.
+    Function-call `arguments` must always be valid JSON (truncated streams fall back to `{}`).
+28. **Turn-finish sounds mark a finished client turn, not each model call.** Routers call
+    `config.notifications.notify_agent_done(source)` only when `turn_detection.should_notify()`
+    says the request is a real agent turn (at least one non-web tool, not a Claude Code side
+    query/auto-mode classifier/title helper, not a compaction) *and* the response ends without
+    any tool call: `/v1/responses` has no `function_call`/`custom_tool_call`/`*_call` item and
+    `status == "completed"`; `/v1/messages` has no `tool_use` block, is not truncated;
+    `/v1/chat/completions` has no `tool_calls`. Claude Code's WebSearch side query is answered
+    before the provider and never notifies. Playback is async and debounced (0.75 s); the
+    default chime is generated under `.key-router/notifications/default.wav`, uploads live
+    beside it (gitignored), and settings live in `config.json::notifications`. `test/conftest.py`
+    silences playback so tests never spawn audio players or write real sound files.
+29. **Command Code is a built-in provider.** `provider/commandcode/adapter.py` reads
+    `secrets.json::keys.commandcode` / `BUILTIN_BASE_URLS["commandcode"]`, and direct/mapped model
+    ids keep slashes after `commandcode/` (`commandcode/deepseek/deepseek-v4.1-flash`).
+    `config/provider_migrations.py::migrate_commandcode_custom_provider()` runs from
+    `cli/main.py::_serve()` — do not move it into `create_app()`, because every test suite builds
+    the app and would mutate the developer's real config/secrets. The migration copies the key to
+    the built-in slot, repoints `model_mappings`, and removes the duplicate custom provider/key;
+    `nvidia-nim` and other custom providers stay untouched.
+
+30. **Codex model display comes from the managed catalog, not the wire response.** Codex ignores
+    `response.model` and the `openai-model` header; a mismatched header triggers its hardcoded
+    "high-risk cyber activity" reroute warning. key-router therefore generates
+    `~/.codex/key-router-models.json` (`config/codex_models.py`) from `model_mappings` and sets
+    `model_catalog_json` in `~/.codex/config.toml`, so a route like
+    `codex -> commandcode/deepseek/deepseek-v4.1-flash` shows as
+    `deepseek-v4.1-flash (kr-commandcode)` in Codex. Catalog entries clone `model_messages` /
+    tool metadata from `~/.codex/models_cache.json` (fallback template on a fresh install) so
+    code mode, `exec_command`/`apply_patch` and the instructions stay intact. Refresh it on
+    Codex setup, route save (`POST /api/models`), context-window save and proxy startup;
+    uninstall removes the key/file only when it still points at key-router's catalog.
+
+31. **Claude Code model label uses `modelPicker` + a managed slug.** Claude Code's header does not
+    use `response.model`, and `modelPicker` labels are ignored for built-in aliases
+    (`opus`/`sonnet`/`haiku`/`fable`). `server_helpers` therefore writes
+    `ANTHROPIC_MODEL=kr-claude` (or the matched exact route key) plus a managed `modelPicker` row
+    with the route display label and a `behavesAs` ID from the selected family
+    (`claude-fable-5-1`, `claude-sonnet-4-6`, `claude-opus-4-8`, `claude-haiku-4-5`) so no
+    "unrecognized model" warning appears. Prefixed aliases resolve through ModelMapper's
+    keyword/family fallback (`kr-claude` → `claude`). User `model`, permissions, `modelSettings`
+    and custom picker rows are preserved; sync it on Claude setup, route save
+    (`POST /api/models`) and proxy startup. Uninstall removes only key-router's row and managed
+    `ANTHROPIC_MODEL` value, keeping a user's own picker rows and model setting.
 
 ---
 
@@ -387,11 +474,10 @@ No keys or base URLs live here. Manage them in the dashboard **Settings** tab (s
 
 ```json
 {
-  "keys": {"openrouter": "...", "deepseek": "...", "google": "..."},
+  "keys": {"openrouter": "...", "deepseek": "...", "google": "...", "commandcode": "..."},
   "custom_keys": {"<provider-id>": "..."},
-  "base_urls": {"openrouter": "...", "deepseek_anthropic": "...", "deepseek_openai": "...", "google": "..."},
-  "tool_keys": {"github": "..."},
-  "web_search": {"searxng_url": "http://127.0.0.1:8888"}
+  "base_urls": {"openrouter": "...", "deepseek_anthropic": "...", "deepseek_openai": "...", "google": "...", "commandcode": "..."},
+  "tool_keys": {"github": "..."}
 }
 ```
 
@@ -407,7 +493,9 @@ on every instantiation, so Settings changes apply without a restart.
   "custom_providers": {"<id>": {"provider_api": "openai_compatible|anthropic", "...": "..."}},
   "ide_detected": {},
   "codex_cli_detected": {},
-  "recent_dirs": []
+  "recent_dirs": [],
+  "runtime": {"stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 120, "codex_context_window": 0},
+  "notifications": {"enabled": true, "sound": "default"}
 }
 ```
 
@@ -424,14 +512,17 @@ Per agent: `id`, `name`, `cli`, `model`, `workdir`, `permission`, `effort`, `too
 
 ### Files written outside the repo
 
-`~/.claude/settings.json` (`ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY`),
-`~/.codex/config.toml` (`model_provider = "key-router"`),
+`~/.claude/settings.json` (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, managed
+`ANTHROPIC_MODEL` + `modelPicker` row),
+`~/.codex/config.toml` (`model_provider = "key-router"`, managed `model_catalog_json` and optional
+`model_context_window`), `~/.codex/key-router-models.json` (generated model catalog),
 IDE `User/settings.json` (`claudeCode.disableLoginPrompt`),
 `~/.config/environment.d/key-router.conf` / `setx` / `launchctl` for `KEY_ROUTER_API_KEY`,
 and for personal tools: `.key-router/tools.json` (tracked registry, `0600`),
 `.key-router/runtime.json` (gitignored pid/token/port), `.key-router/logs/<id>.log` (start/setup
-output), `.key-router/data/<id>/` (per-tool state, e.g. the Git tool's `state.json`). Installed
-tool code lives in the repo's `tools/<id>/`.
+output), `.key-router/data/<id>/` (per-tool state, e.g. the Git tool's `state.json`),
+`.key-router/notifications/` (generated default chime + uploaded custom sounds, gitignored).
+Installed tool code lives in the repo's `tools/<id>/`.
 
 ---
 
@@ -518,6 +609,12 @@ Do not import `proxy/` or `config/` from a tool.
 | Tool will not start / stays "starting" | `proxy/tools_hub.py` (manifest `start`/`health`, port, env), `.key-router/logs/<id>.log` |
 | Tool iframe shows 401 | session token mismatch — restart the tool; check `KEY_ROUTER_TOOL_TOKEN` handling in the tool |
 | Codex "narrates" instead of running tools | `proxy/responses_ingress.py` (`looks_like_action_narration`, `_extract_text_tool_calls`), `proxy/routers/responses.py` |
+| Codex keeps hitting `context_length_exceeded` / never auto-compacts | streaming usage (`provider/openai_base.py`, `provider/googleaistudio/adapter.py`, `proxy/responses_ingress.py`), error code (`proxy/errors.py`, `proxy/routers/responses.py`), `proxy/context_recovery.py`, `runtime.codex_context_window` |
+| No finish sound after Codex / Claude Code replies | `config/notifications.py`, router hooks in `proxy/routers/{anthropic,responses,openai}.py`, `config.json::notifications` |
+| Codex shows its bundled GPT model instead of the key-router route | `config/codex_models.py`, `config/codex_config.py::sync_codex_model_catalog`, `~/.codex/key-router-models.json` (`model_catalog_json`), restart Codex after route changes |
+| Claude Code shows Fable/Sonnet instead of the routed model | `proxy/server_helpers.py` (`sync_claude_model_display`, `modelPicker`, `ANTHROPIC_MODEL=kr-*`), restart Claude Code/extension after route changes |
+| Command Code still on a custom provider / duplicate after upgrade | `config/provider_migrations.py` (runs from `cli/main.py::_serve()`), restart via `start.sh` |
+| Custom Codex tool (`apply_patch`) / namespaced tool lost | `proxy/responses_ingress.py` (`_flatten_tools`, `_build_tool_output_item`, `_tool_meta_for`) |
 | `Invalid discriminator value ... at messages.N.role` | `proxy/routers/anthropic.py::_fold_system_messages` (Claude Code sends `role: "system"` messages) |
 | `Invalid input at thinking` | `proxy/routers/anthropic.py::_strip_thinking_display` (Claude Code sends `thinking.display`) |
 | `content[].thinking ... must be passed back` | `proxy/responses_ingress.py` (thinking ↔ Responses `reasoning` items; attach to `tool_use`) |

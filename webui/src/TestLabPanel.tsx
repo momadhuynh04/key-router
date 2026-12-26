@@ -259,7 +259,7 @@ export default function TestLabPanel() {
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Test lab</h2>
           <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-text-secondary">
             {scenario === 'web-search'
-              ? 'Run one headless turn that must call the proxy web_search_xng tool and cite real sources. The proxy performs the search, so the run is judged on the URLs the agent reports.'
+              ? 'Run one headless turn that must call the proxy web_search tool and cite real sources. The proxy performs the search, so the run is judged on the URLs the agent reports.'
               : scenario === 'image-pruning'
                 ? 'Run one headless turn that reads the proxy image limits and reports them. The checks compare what the agent saw with the limits the proxy recorded for the run.'
                 : 'Run one headless agent turn and verify image understanding, file writing, OS/language discovery and a Markdown review.'}
@@ -370,7 +370,7 @@ export default function TestLabPanel() {
             </div>
             <p className="mt-2 text-xs text-text-muted">
               {scenario === 'web-search'
-                ? 'Requires SearXNG under Settings → Web search; otherwise the check is skipped.'
+                ? 'Uses the built-in web search backend (Bing RSS + HTML fallback); check Settings → Web search for availability.'
                 : scenario === 'image-pruning'
                   ? 'Uses Settings → Image context. The run passes when the agent reports the limits and pruning was enabled while it ran.'
                   : `Detected on this machine: ${meta.languages.length ? meta.languages.join(', ') : 'no known toolchains'}`}

@@ -1,7 +1,7 @@
 {
   "model_mappings": {
-    "codex": "command-code-openai/deepseek/deepseek-v4.1-flash",
-    "claude": "command-code-openai/deepseek/deepseek-v4.1-flash"
+    "codex": "commandcode/deepseek/deepseek-v4.1-flash",
+    "claude": "commandcode/deepseek/deepseek-v4.1-flash"
   },
   "ide_detected": {
     "vscode": {
@@ -10,7 +10,7 @@
       "name": "VS Code",
       "config_dir": "Code",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-13T00:20:15.699845"
+      "last_detected": "2026-12-26T20:51:55.465289"
     },
     "vscodium": {
       "binary": "/usr/bin/codium",
@@ -18,7 +18,7 @@
       "name": "VSCodium",
       "config_dir": "VSCodium",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-13T00:20:15.865692"
+      "last_detected": "2026-12-26T20:51:55.642480"
     },
     "cursor": {
       "binary": "/usr/bin/cursor",
@@ -26,43 +26,16 @@
       "name": "Cursor",
       "config_dir": "Cursor",
       "supports_claude_extension": true,
-      "last_detected": "2026-12-13T00:20:16.073870"
+      "last_detected": "2026-12-26T20:51:55.863098"
     }
   },
   "codex_cli_detected": {
     "binary": "/usr/bin/codex",
     "version": "codex-cli 0.149.0",
     "name": "Codex CLI",
-    "last_detected": "2026-12-12T23:08:20.846369"
+    "last_detected": "2026-12-26T20:51:55.306335"
   },
   "custom_providers": {
-    "command-code-openai": {
-      "id": "command-code-openai",
-      "display_name": "command-code-openai",
-      "provider_api": "openai_compatible",
-      "base_url": "https://api.commandcode.ai/provider/v1",
-      "headers": {},
-      "models": [
-        {
-          "id": "z-ai/glm-5.3-flash",
-          "name": "glm-5.3-flash",
-          "reasoning": true,
-          "image": true
-        },
-        {
-          "id": "deepseek/deepseek-v4.1-flash",
-          "name": "deepseek-v4.1-flash",
-          "reasoning": true,
-          "image": true
-        },
-        {
-          "id": "meta/muse-ember-1.1",
-          "name": "muse-ember-1.1",
-          "reasoning": false,
-          "image": true
-        }
-      ]
-    },
     "nvidia-nim": {
       "id": "nvidia-nim",
       "display_name": "nvidia-nim",
@@ -118,5 +91,9 @@
     "keep_recent": 1,
     "placeholder": true,
     "routes": {}
+  },
+  "notifications": {
+    "enabled": true,
+    "sound": "sao-lai-khong-nhi-dmm.mp3"
   }
 }

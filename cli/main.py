@@ -10,6 +10,23 @@ except ImportError:
 
 
 def _serve():
+    from config.provider_migrations import migrate_commandcode_custom_provider
+
+    try:
+        migrate_commandcode_custom_provider()
+    except Exception as exc:
+        print(f"[!] Provider migration failed: {exc}")
+    try:
+        from config.codex_config import codex_configured, sync_codex_model_catalog
+        if codex_configured():
+            sync_codex_model_catalog()
+    except Exception as exc:
+        print(f"[!] Codex model catalog sync failed: {exc}")
+    try:
+        from proxy.server_helpers import sync_claude_model_display
+        sync_claude_model_display()
+    except Exception as exc:
+        print(f"[!] Claude Code model label sync failed: {exc}")
     print(f"Starting key-router proxy on {settings.host}:{settings.port}")
     uvicorn.run("proxy.server:app", host=settings.host, port=settings.port, reload=True)
 
