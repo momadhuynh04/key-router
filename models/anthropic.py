@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import List, Optional, Union, Dict, Any
 
 class MessageContent(BaseModel):
@@ -41,6 +41,20 @@ class AnthropicUsage(BaseModel):
     reasoning_tokens: int = 0
     model_config = {"extra": "allow"}
 
+    @field_validator(
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_tokens",
+        mode="before",
+    )
+    @classmethod
+    def _none_to_zero(cls, v: Any) -> int:
+        if v is None:
+            return 0
+        return int(v)
+
 class AnthropicResponse(BaseModel):
     id: str
     type: str = "message"
@@ -49,5 +63,5 @@ class AnthropicResponse(BaseModel):
     model: str
     stop_reason: Optional[str] = None
     stop_sequence: Optional[str] = None
-    usage: AnthropicUsage
+    usage: AnthropicUsage = AnthropicUsage()
     model_config = {"extra": "allow"}

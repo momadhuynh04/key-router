@@ -86,7 +86,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-20" onMouseDown={onClose}>
       <div
-        className="w-full max-w-xl rounded-2xl border border-border bg-surface-900 p-5 shadow-2xl"
+        className="w-full max-w-xl border border-border bg-surface-900 p-5 shadow-2xl"
         onMouseDown={event => event.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between gap-3">
@@ -119,9 +119,9 @@ function ToolRow({ tool, busy, onOpen, onStart, onStop, onRestart, onSetup, onLo
   const broken = !missing && Boolean(tool.error)
 
   return (
-    <article className={`group flex flex-col gap-4 rounded-2xl border bg-surface-900 p-4 transition-all hover:bg-surface-850 lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-6 lg:px-5 lg:py-4 ${missing ? 'opacity-70 hover:opacity-100' : ''} ${tool.running ? 'border-brand-border' : 'border-border'}`}>
+    <article className={`group flex flex-col gap-4 py-5 transition-all lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-6 ${missing ? 'opacity-70 hover:opacity-100' : ''}`}>
       <div className="flex min-w-0 items-start gap-3.5">
-        <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br ${gradientFor(tool.id)} text-sm font-bold tracking-wide text-white shadow-inner ${missing ? 'opacity-50 grayscale' : ''}`}>
+        <div className={`flex h-12 w-12 shrink-0 items-center justify-center bg-gradient-to-br ${gradientFor(tool.id)} text-sm font-bold tracking-wide text-white shadow-inner ${missing ? 'opacity-50 grayscale' : ''}`}>
           {initialsFor(tool.name)}
         </div>
 
@@ -347,7 +347,7 @@ export default function ToolsPanel() {
 
   if (!data) {
     return (
-      <div className="rounded-2xl border border-border bg-surface-900 p-6 text-sm text-text-muted">
+      <div className="border-b border-border py-6 text-sm text-text-muted">
         {error || 'Loading tools…'}
       </div>
     )
@@ -357,10 +357,10 @@ export default function ToolsPanel() {
     const status = statusOf(openTool)
     return (
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface-900 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-4">
           <div className="flex min-w-0 items-center gap-3">
             <button onClick={() => setOpenTool(null)} className={btnCls}>← All tools</button>
-            <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br ${gradientFor(openTool.id)} text-xs font-bold text-white`}>
+            <div className={`flex h-9 w-9 shrink-0 items-center justify-center bg-gradient-to-br ${gradientFor(openTool.id)} text-xs font-bold text-white`}>
               {initialsFor(openTool.name)}
             </div>
             <div className="min-w-0">
@@ -377,14 +377,14 @@ export default function ToolsPanel() {
           </div>
         </div>
         {!openTool.running && (
-          <div className="rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">
+          <div className="border-l-2 border-danger pl-3 py-1 text-sm text-danger">
             This tool is not running. Go back and press Start.
           </div>
         )}
         <iframe
           src={openTool.frame_url || openTool.url}
           title={openTool.name}
-          className="h-[calc(100vh-190px)] w-full rounded-2xl border border-border bg-surface-900"
+          className="h-[calc(100vh-190px)] w-full border border-border bg-surface-900"
         />
       </div>
     )
@@ -425,7 +425,7 @@ export default function ToolsPanel() {
             <button
               key={id}
               onClick={() => setStatusFilter(id)}
-              className={`h-7 rounded-full px-3 text-xs font-medium transition-colors ${statusFilter === id ? 'bg-white text-surface-950 shadow-sm' : 'text-text-muted hover:text-text-secondary'}`}
+              className={`h-7 rounded-full px-3 text-xs font-medium transition-colors ${statusFilter === id ? 'bg-brand text-white shadow-sm' : 'text-text-muted hover:text-text-secondary'}`}
             >
               {label} <span className="opacity-60">{count}</span>
             </button>
@@ -434,8 +434,8 @@ export default function ToolsPanel() {
       </div>
 
       {data.installed.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border bg-surface-900 px-6 py-16 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-surface-850 text-text-muted">
+        <div className="flex flex-col items-center justify-center gap-3 border-y border-dashed border-border px-6 py-16 text-center">
+          <div className="flex h-12 w-12 items-center justify-center text-text-muted">
             <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085" /></svg>
           </div>
           <div>
@@ -444,11 +444,11 @@ export default function ToolsPanel() {
           </div>
         </div>
       ) : visible.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-border bg-surface-900 px-6 py-14 text-center text-sm text-text-muted">
+        <div className="border-y border-dashed border-border px-6 py-14 text-center text-sm text-text-muted">
           No tools match this filter.
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col divide-y divide-border">
           {visible.map(tool => (
             <ToolRow
               key={tool.id}
@@ -498,12 +498,12 @@ export default function ToolsPanel() {
 
       {logs && (
         <Modal title={`${logs.id} log`} onClose={() => setLogs(null)}>
-          <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded-xl border border-border bg-surface-950 p-3 font-mono text-[11px] leading-relaxed text-text-secondary">{logs.text}</pre>
+          <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all border-y border-border p-3 font-mono text-[11px] leading-relaxed text-text-secondary">{logs.text}</pre>
         </Modal>
       )}
 
-      {error && <div className="rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger whitespace-pre-wrap">{error}</div>}
-      {notice && <div className="rounded-lg border border-success/30 bg-success/10 p-3 text-sm text-success">{notice}</div>}
+      {error && <div className="border-l-2 border-danger pl-3 py-1 text-sm text-danger whitespace-pre-wrap">{error}</div>}
+      {notice && <div className="border-l-2 border-success pl-3 py-1 text-sm text-success">{notice}</div>}
     </div>
   )
 }

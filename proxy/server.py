@@ -7,14 +7,18 @@ from proxy.server_helpers import (
     _safe_merge_json,
     _get_ide_settings_path,
     IDE_DEFINITIONS,
+    CLIENT_DEFINITIONS,
 )
 import proxy.server_helpers as _helpers
 
 def _detect_ides(*a, **kw):
     return _helpers._detect_ides(*a, **kw)
 
-def _launch_ide(*a, **kw):
-    return _helpers._launch_ide(*a, **kw)
+def _detect_clients(*a, **kw):
+    return _helpers._detect_clients(*a, **kw)
+
+def _detect_client(*a, **kw):
+    return _helpers._detect_client(*a, **kw)
 
 app = create_app()
 

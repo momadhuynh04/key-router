@@ -11,11 +11,16 @@ except ImportError:
 
 def _serve():
     from config.provider_migrations import migrate_commandcode_custom_provider
+    from config.store import migrate_config_file
 
     try:
         migrate_commandcode_custom_provider()
     except Exception as exc:
         print(f"[!] Provider migration failed: {exc}")
+    try:
+        migrate_config_file()
+    except Exception as exc:
+        print(f"[!] Config normalization failed: {exc}")
     try:
         from config.codex_config import codex_configured, sync_codex_model_catalog
         if codex_configured():

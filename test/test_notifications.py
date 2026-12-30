@@ -396,29 +396,175 @@ def test_turn_detection_excludes_auxiliary_and_compaction():
     assert turn_detection.should_notify(no_tools) is False
 
 
-def test_messages_websearch_side_query_is_answered_locally(monkeypatch):
+def test_turn_detection_excludes_subagents_memory_and_headers():
+    tools = _CLAUDE_TOOLS
+    base = AnthropicRequest(
+        model="claude", tools=tools,
+        messages=[Message(role="user", content="run tests")],
+    )
+    assert turn_detection.should_notify(base) is True
+
+    # Claude Code subagent via SubagentHandback tool
+    sub_tool = AnthropicRequest(
+        model="claude",
+        tools=tools + [{"name": "SubagentHandback", "input_schema": {"type": "object"}}],
+        messages=[Message(role="user", content="verify files")],
+    )
+    assert turn_detection.should_notify(sub_tool) is False
+
+    # Claude Code subagent via earlier <system-reminder> message
+    sub_msg = AnthropicRequest(
+        model="claude",
+        tools=tools,
+        messages=[
+            Message(role="user", content="<system-reminder>\nYour final report is delivered through SubagentHandback: call it when done."),
+            Message(role="assistant", content="checking..."),
+            Message(role="user", content="tool output"),
+        ],
+    )
+    assert turn_detection.should_notify(sub_msg) is False
+
+    # Post-turn memory extraction & Codex rollout/title background prompts
+    mem_extract = AnthropicRequest(
+        model="claude", tools=tools,
+        system="You are now acting as the memory extraction subagent. Analyze the most recent turn.",
+        messages=[Message(role="user", content="update memories")],
+    )
+    assert turn_detection.should_notify(mem_extract) is False
+
+    rollout = AnthropicRequest(
+        model="gpt-5-codex", tools=_CODEX_TOOLS,
+        system="Analyze this rollout and produce JSON with `rollout_summary` and `rollout_slug`.",
+        messages=[Message(role="user", content="rollout")],
+    )
+    assert turn_detection.should_notify(rollout) is False
+
+    # tool_choice=none & structured JSON output side queries
+    tc_none = AnthropicRequest(
+        model="claude", tools=tools,
+        tool_choice={"type": "none"},
+        messages=[Message(role="user", content="classify")],
+    )
+    assert turn_detection.should_notify(tc_none) is False
+
+    structured = AnthropicRequest(
+        model="claude", tools=tools,
+        output_config={"format": {"type": "json_schema", "schema": {"type": "object"}}},
+        messages=[Message(role="user", content="evaluate")],
+    )
+    assert turn_detection.should_notify(structured) is False
+
+    # Subagent & auxiliary headers (Claude Code + Codex)
+    for hdr in (
+        {"x-claude-code-parent-agent-id": "agent-123"},
+        {"x-claude-code-auxiliary-type": "classifier"},
+        {"x-claude-code-compaction": "1"},
+        {"x-claude-runner-nested-call": "true"},
+        {"x-openai-subagent": "review"},
+        {"x-codex-parent-thread-id": "thr-abc"},
+        {"x-codex-guardian": "1"},
+        {"x-openai-memgen-request": "true"},
+    ):
+        assert turn_detection.should_notify(base, headers=hdr) is False, hdr
+
+
+@patch("proxy.server.provider_router.get_provider")
+def test_passthrough_stream_never_notifies_on_error_cut_empty_or_subagent(mock_get_provider, monkeypatch):
+    from config import runtime_settings
+
     calls = []
     monkeypatch.setattr(notifications, "notify_agent_done", lambda source="": calls.append(source) or True)
+    monkeypatch.setattr(
+        runtime_settings,
+        "get_runtime",
+        lambda: {"stream_mode": "stream", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 120, "codex_context_window": 0},
+    )
+    mock_provider = mock_get_provider.return_value
+    mock_provider.translate_request = AsyncMock(return_value={})
+    mock_provider.target_model = "test-model"
 
-    async def fake_search(query, limit=5, allowed_domains=None, blocked_domains=None):
-        return [{"title": "Rust", "url": "https://www.rust-lang.org/", "snippet": "news"}]
+    def _msg_body():
+        return {
+            "model": "claude",
+            "max_tokens": 100,
+            "stream": True,
+            "tools": _CLAUDE_TOOLS,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
 
-    monkeypatch.setattr("proxy.websearch.search", fake_search)
-    body = {
-        "model": "kr-claude", "max_tokens": 1024,
-        "system": "You run a web search for another Claude model, which is waiting on the result.",
-        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
-        "messages": [{"role": "user", "content": "Perform a web search for the query: rust news"}],
-    }
-    response = client.post("/v1/messages", json=body)
-    assert response.status_code == 200
-    content = response.json()["content"]
-    assert content[0]["type"] == "server_tool_use"
-    assert content[1]["type"] == "web_search_tool_result"
-    assert content[1]["content"][0]["url"] == "https://www.rust-lang.org/"
+    # 1. Mid-stream error event must NOT notify
+    mock_provider.stream = _stream([
+        SSEEvent(event="message_start", data={"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        SSEEvent(event="error", data={"type": "error", "error": {"type": "api_error", "message": "boom"}}),
+    ])
+    assert client.post("/v1/messages", json=_msg_body()).status_code == 200
     assert calls == []
 
-    response = client.post("/v1/messages", json={**body, "stream": True})
-    assert response.status_code == 200
-    assert "web_search_tool_result" in response.text
+    # 2. Premature EOF (no message_stop) must NOT notify
+    mock_provider.stream = _stream([
+        SSEEvent(event="message_start", data={"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        SSEEvent(event="content_block_start", data={"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        SSEEvent(event="content_block_delta", data={"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial..."}}),
+    ])
+    assert client.post("/v1/messages", json=_msg_body()).status_code == 200
     assert calls == []
+
+    # 3. Thinking-only (no visible text) must NOT notify
+    mock_provider.stream = _stream([
+        SSEEvent(event="message_start", data={"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        SSEEvent(event="content_block_start", data={"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        SSEEvent(event="content_block_delta", data={"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}}),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ])
+    assert client.post("/v1/messages", json=_msg_body()).status_code == 200
+    assert calls == []
+
+    # 4. pause_turn must NOT notify
+    mock_provider.stream = _stream([
+        SSEEvent(event="message_start", data={"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        SSEEvent(event="content_block_start", data={"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        SSEEvent(event="content_block_delta", data={"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pausing"}}),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={"type": "message_delta", "delta": {"stop_reason": "pause_turn"}, "usage": {"output_tokens": 2}}),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ])
+    assert client.post("/v1/messages", json=_msg_body()).status_code == 200
+    assert calls == []
+
+    # 5. Subagent header on /v1/responses must NOT notify; premature EOF on /v1/responses must NOT notify
+    complete_events = [
+        SSEEvent(event="message_start", data={"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+        SSEEvent(event="content_block_start", data={"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        SSEEvent(event="content_block_delta", data={"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "subagent done"}}),
+        SSEEvent(event="content_block_stop", data={"type": "content_block_stop", "index": 0}),
+        SSEEvent(event="message_delta", data={"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        SSEEvent(event="message_stop", data={"type": "message_stop"}),
+    ]
+    mock_provider.stream = _stream(complete_events)
+    resp = client.post(
+        "/v1/responses",
+        json={"model": "gpt-5-codex", "input": "hi", "stream": True, "tools": _CODEX_TOOLS},
+        headers={"x-openai-subagent": "thread_spawn"},
+    )
+    assert resp.status_code == 200
+    assert calls == []
+
+    # Premature EOF (missing message_stop) on /v1/responses must NOT notify
+    mock_provider.stream = _stream(complete_events[:-1])
+    resp = client.post(
+        "/v1/responses",
+        json={"model": "gpt-5-codex", "input": "hi", "stream": True, "tools": _CODEX_TOOLS},
+    )
+    assert resp.status_code == 200
+    assert calls == []
+
+    # Real completed main turn DOES notify
+    mock_provider.stream = _stream(complete_events)
+    resp = client.post(
+        "/v1/responses",
+        json={"model": "gpt-5-codex", "input": "hi", "stream": True, "tools": _CODEX_TOOLS},
+    )
+    assert resp.status_code == 200
+    assert calls == ["codex"]

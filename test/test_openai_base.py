@@ -630,10 +630,9 @@ def test_anthropic_wire_body_strips_internal_fields_and_defaults_max_tokens():
         "parallel_tool_calls": False,
         "response_format": {"type": "json_object"},
         "tool_meta": {"t": {"custom": True}},
-        "web_search": True,
     })
     body = anthropic_wire_body(request)
 
     assert body["max_tokens"] == DEFAULT_ANTHROPIC_MAX_TOKENS
-    for field in ("reasoning_effort", "parallel_tool_calls", "response_format", "tool_meta", "web_search"):
+    for field in ("reasoning_effort", "parallel_tool_calls", "response_format", "tool_meta"):
         assert field not in body

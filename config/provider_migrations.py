@@ -57,6 +57,7 @@ def migrate_commandcode_custom_provider() -> bool:
 
     builtin_key = secrets.get_builtin_key(COMMANDCODE_ID)
     mappings = data.get("model_mappings")
+    cm = data.get("client_models")
     for pid in matching:
         custom_key = secrets.get_custom_key(pid)
         if not builtin_key and custom_key:
@@ -64,14 +65,23 @@ def migrate_commandcode_custom_provider() -> bool:
             builtin_key = custom_key
         if custom_key:
             secrets.delete_custom_key(pid)
+        prefix = f"{pid}/"
         if isinstance(mappings, dict):
-            prefix = f"{pid}/"
             for source, target in list(mappings.items()):
                 if isinstance(target, str) and target.startswith(prefix):
                     rest = target[len(prefix):]
                     mappings[source] = (
                         target if pid == COMMANDCODE_ID else f"{COMMANDCODE_ID}/{rest}"
                     )
+        if isinstance(cm, dict) and pid != COMMANDCODE_ID:
+            dm = cm.get("default_model")
+            if isinstance(dm, str) and dm.startswith(prefix):
+                cm["default_model"] = f"{COMMANDCODE_ID}/{dm[len(prefix):]}"
+            if isinstance(cm.get("selected"), list):
+                cm["selected"] = [
+                    f"{COMMANDCODE_ID}/{m[len(prefix):]}" if isinstance(m, str) and m.startswith(prefix) else m
+                    for m in cm["selected"]
+                ]
         del providers[pid]
 
     if isinstance(mappings, dict):

@@ -112,10 +112,10 @@ export default function CustomProviderModal({ customProviders, editingProvider, 
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6" onClick={onClose}>
-      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-border bg-surface-900 shadow-xl p-6" onClick={e=>e.stopPropagation()}>
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto border border-border bg-surface-900 shadow-2xl p-6" onClick={e=>e.stopPropagation()}>
         <div className="flex items-center justify-between gap-4 pb-4 border-b border-border mb-5">
           <h3 className="text-sm font-semibold text-text-primary">{isEdit ? 'Edit custom provider' : 'Add custom provider'}</h3>
-          <button onClick={onClose} className="w-8 h-8 rounded-full hover:bg-white/5 flex items-center justify-center text-text-muted">×</button>
+          <button onClick={onClose} className="w-8 h-8 rounded-full hover:bg-surface-800/60 flex items-center justify-center text-text-muted">×</button>
         </div>
 
         <div className="space-y-4">
@@ -173,7 +173,7 @@ export default function CustomProviderModal({ customProviders, editingProvider, 
               </div>
             </div>
             {fetchNote && <p className={`text-xs mb-2 ${fetchNote.error ? 'text-danger' : 'text-success'}`}>{fetchNote.text}</p>}
-            <div className="rounded-xl border border-border p-3 space-y-2 bg-surface-850">
+            <div className="border-y border-border py-3 space-y-2">
               <div className="grid grid-cols-[1fr_1fr_auto] gap-2 text-xs text-text-muted">
                 <span>ID</span><span>Name</span><span />
               </div>
@@ -205,9 +205,9 @@ export default function CustomProviderModal({ customProviders, editingProvider, 
             </div>
           </div>
 
-          {error && <div className="text-sm text-danger rounded-lg bg-danger/10 border border-danger/20 p-3">{error}</div>}
+          {error && <div className="text-sm text-danger border-l-2 border-danger pl-3 py-1">{error}</div>}
           {touched && blockers.length > 0 && (
-            <div className="rounded-lg border border-border bg-surface-850 p-3 text-xs text-text-muted">
+            <div className="border-l-2 border-border pl-3 py-1 text-xs text-text-muted">
               <p className="font-medium text-text-secondary mb-1">Submit is disabled until:</p>
               <ul className="list-disc pl-4 space-y-0.5">
                 {blockers.map(blocker => <li key={blocker}>{blocker}</li>)}

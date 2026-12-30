@@ -14,13 +14,18 @@ from config.codex_models import (
 )
 
 
+TARGET = "commandcode/deepseek/deepseek-v4.1-flash"
+
+
 @pytest.fixture
 def mappings(monkeypatch):
     data = {
-        "codex": "commandcode/deepseek/deepseek-v4.1-flash",
-        "claude": "commandcode/deepseek/deepseek-v4.1-flash",
+        "codex": TARGET,
+        "claude": TARGET,
     }
+    client = {"default_model": TARGET, "selected": [TARGET]}
     monkeypatch.setattr(codex_config, "_current_mappings", lambda: dict(data))
+    monkeypatch.setattr(codex_config, "_current_client_config", lambda: dict(client))
     return data
 
 
@@ -78,7 +83,9 @@ def test_catalog_uses_codex_route_and_dedupes_claude(tmp_path):
     assert model["visibility"] == "list"
     assert model["supported_in_api"] is True
     assert model["priority"] == 0
-    assert model["tool_mode"] == "code_mode_only"
+    assert model["tool_mode"] is None
+    assert model["use_responses_lite"] is False
+    assert model["prefer_websockets"] is False
     assert model["apply_patch_tool_type"] == "freeform"
     assert model["model_messages"]["instructions_template"] == FALLBACK_INSTRUCTIONS
 
@@ -133,7 +140,10 @@ def test_catalog_clones_given_codex_cache_entry(tmp_path):
     assert model["slug"] == "codex"
     assert model["display_name"] == "deepseek-v4.1-flash (kr-commandcode)"
     assert model["model_messages"]["instructions_template"] == "Cached Codex instructions"
-    assert model["tool_mode"] == "code_mode_only"
+    assert model["tool_mode"] is None
+    assert model["use_responses_lite"] is False
+    assert model["prefer_websockets"] is False
+    assert model["supports_search_tool"] is False
     assert model["shell_type"] == "unified_exec"
     assert model["upgrade"] is None
     assert model["service_tiers"] == []
@@ -161,11 +171,13 @@ def test_setup_writes_catalog_and_points_config_at_it(tmp_path, mappings):
     catalog_path = get_codex_catalog_path(str(path))
     assert data["model_catalog_json"] == catalog_path
     assert data["model_context_window"] == 128000
+    assert data["model"] == TARGET
 
     catalog = json.loads(open(catalog_path, encoding="utf-8").read())
     model = catalog["models"][0]
-    assert model["slug"] == "codex"
+    assert model["slug"] == TARGET
     assert model["display_name"] == "deepseek-v4.1-flash (kr-commandcode)"
+    assert model["description"] == f"key-router model '{TARGET}'"
     assert model["context_window"] == 128000
     assert model["model_messages"]["instructions_template"]
 
@@ -179,23 +191,26 @@ def test_setup_is_idempotent_with_catalog(tmp_path, mappings):
     assert os.path.getmtime(path) == mtime
 
 
-def test_sync_catalog_follows_route_changes(tmp_path, monkeypatch):
+def test_sync_catalog_follows_exposed_model_changes(tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
-    current = {"codex": "commandcode/deepseek/deepseek-v4.1-flash"}
-    monkeypatch.setattr(codex_config, "_current_mappings", lambda: dict(current))
+    current = {"default_model": TARGET, "selected": [TARGET]}
+    monkeypatch.setattr(codex_config, "_current_client_config", lambda: dict(current))
     codex_config.setup_codex_config(config_path=str(path))
 
-    current["codex"] = "openrouter/anthropic/claude-sonnet-4.5"
+    new_target = "openrouter/anthropic/claude-sonnet-4.5"
+    current["default_model"] = new_target
+    current["selected"] = [new_target]
     assert codex_config.sync_codex_model_catalog(config_path=str(path)) is True
 
     catalog = json.loads(
         open(get_codex_catalog_path(str(path)), encoding="utf-8").read()
     )
     model = catalog["models"][0]
+    assert model["slug"] == new_target
     assert model["display_name"] == "claude-sonnet-4.5 (kr-openrouter)"
-    assert model["description"] == (
-        "key-router route 'codex' -> openrouter/anthropic/claude-sonnet-4.5"
-    )
+    assert model["description"] == f"key-router model '{new_target}'"
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert data["model"] == new_target
 
 
 def test_context_window_sync_updates_catalog(tmp_path, mappings):

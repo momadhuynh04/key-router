@@ -2,25 +2,25 @@
 
 Local FastAPI proxy that lets Claude Code and Codex use OpenRouter, DeepSeek, Google AI Studio,
 Command Code, or any OpenAI/Anthropic-compatible API — with full tool fidelity, thinking mode and
-streaming. A React + Tailwind dashboard manages routes, providers, test runs, launchers, agents,
-tools and skills.
+streaming. A React + Tailwind dashboard manages client model exposure, providers, test runs,
+client integrations, agents, tools and skills.
 
 **Docs:** [Architecture](ARCHITECTURE.md) · [CHANGELOG](CHANGELOG.md) · [Agent guide](AGENTS.md) · [License](LICENSE)
 
 ## Features
 
 - **Claude Code + Codex**: `POST /v1/messages`, `POST /v1/chat/completions`, `POST /v1/responses`.
-- **Multi-provider routing**: OpenRouter, DeepSeek, Google AI Studio, built-in Command Code and
-  custom OpenAI/Anthropic providers. Direct addressing via `<provider>/<model>` bypasses routes.
-- **Client model names**: Codex uses a generated `~/.codex/key-router-models.json` catalog;
-  Claude Code uses a managed `modelPicker` row + `ANTHROPIC_MODEL=kr-claude`.
+- **Multi-provider**: OpenRouter, DeepSeek, Google AI Studio, built-in Command Code and custom
+  OpenAI/Anthropic providers. Direct addressing via `<provider>/<model>` bypasses any default.
+- **Direct model pickers**: **Client integration** exposes curated (or all) `provider/model` ids to
+  Claude Code (`modelPicker`) and Codex (`~/.codex/key-router-models.json`), so the model is chosen
+  natively in each client instead of editing routes on the dashboard.
 - **Thinking + streaming**: DeepSeek `reasoning_content` and Gemini `thoughtSignature` fixes;
   Anthropic/OpenAI/Responses SSE; agentic retry and context recovery.
 - **Image context limit**: prunes old images by `max_images`/`max_bytes`, keeping recent and
   `cache_control`-marked images.
-- **Built-in web search**: Bing RSS with Bing HTML fallback (no SearXNG, no API key), a `web_search`
-  tool on both ingresses, `allowed_domains`/`blocked_domains`, works in both stream modes; Claude
-  Code's `WebSearch` side query is answered directly.
+- **MCP-friendly**: client tools and MCP servers pass through unchanged; the proxy does not ship a
+  built-in web search backend.
 - **Notifications**: finish chime only for real agent turns ending without a tool call; ignores
   classifiers, side queries, helpers and compactions. Upload custom sounds in Settings.
 - **Custom providers, Test lab, Tools hub, Agent bridge (Open WebUI), Skills manager**.
@@ -89,13 +89,30 @@ Open **Settings**:
 
 `secrets.json` is the only key source; `.env` only contains `HOST`/`PORT`.
 
-### 2. Model routing
+### 2. Client integration
 
-**Model routing** tab → choose the `Claude / Codex` route (or a model override) → Target provider →
-Target model → **Save route**. `claude`/`codex` are family routes; exact model keys override them.
+Open the **Client integration** tab:
 
-Address a provider directly with `<provider>/<model>`, for example
-`commandcode/deepseek/deepseek-v4.1-flash` or `deepseekplatform/deepseek-v4.1-flash`.
+1. Press **Refresh model list** to fetch models from every provider you have configured.
+2. Choose one shared **Default model** and tick the models to **Expose** (or **Expose all**).
+3. Press **Save shared models** to write both clients' configs; press **Connect** on first use if a
+   client is not connected yet.
+4. Both Claude Code and Codex see that shared model pool in their native picker and send the
+   chosen `provider/model` id directly to key-router (for example
+   `commandcode/deepseek/deepseek-v4.1-flash`).
+
+**Connect clients** lists Claude Code, Codex, VS Code, VSCodium and Cursor with three states:
+**Connected**, **Not connected**, or **Not installed**. Clients detected on the machine can be
+connected; clients that are not installed cannot be connected. IDE Connect toggles only the Claude Code extension's `claudeCode.disableLoginPrompt` User setting
+(reload the IDE window to apply); the Codex extension uses the Codex config/env connection above.
+
+Claude Code gets a managed `modelPicker` (without a pinned `ANTHROPIC_MODEL`); Codex gets a
+generated `~/.codex/key-router-models.json` catalog plus `model_catalog_json` in
+`~/.codex/config.toml`. Changes apply when the client starts a new session, reloads, or restarts.
+**Sync** rewrites the configured files; each row has its own **Remove** action and **Remove
+key-router** restores all connected clients to their own accounts/config.
+
+Legacy family aliases (`claude`, `codex`) remain available for bridge agents and old configs.
 
 ### 3. Custom providers
 
@@ -110,22 +127,13 @@ python -m cli remove-provider my
 python -m cli list-models my
 ```
 
-### 4. Web search
-
-Built-in and zero-config:
-
-- Backend: Bing RSS with Bing HTML fallback.
-- Tool exposed to models: `web_search` (aliases: `web_search_xng`, `websearch`, `WebSearch`).
-- **Settings → Web search → Test** runs a real probe and shows backend/latency/results.
-- Works in both **Buffered + retry** and **Stream through**; non-search turns still stream token by token.
-
-### 5. Notifications
+### 4. Notifications
 
 **Settings → Notifications**: enable/disable, pick the default sound or upload
 `wav/mp3/ogg/flac` (max 2 MiB), and **Play test**. The chime only fires when a real agent turn
 finishes with no tool call.
 
-### 6. Runtime
+### 5. Runtime
 
 **Settings → Runtime**:
 
@@ -135,19 +143,18 @@ finishes with no tool call.
 - **Codex context window**: writes `model_context_window` into `~/.codex/config.toml` so Codex
   auto-compacts at the right threshold.
 
-### 7. Test lab
+### 6. Test lab
 
 **Test lab** runs one headless agent turn (Claude Code or Codex) inside an
 `agents.json::allowed_roots` folder, optionally with an image. Scenarios:
 
 - `quick-check`: image understanding, HTML/Markdown artifacts, OS/languages, shell command budget.
-- `web-search`: the agent must call `web_search` and cite source URLs.
 - `image-pruning`: reads image limits and reports pruning results.
 
-The model field accepts `provider/model` to bypass routing. Artifacts go to
+The model field accepts `provider/model` directly. Artifacts go to
 `<workdir>/.key-router-testlab/<run-id>/`.
 
-### 8. Personal tools
+### 7. Personal tools
 
 **Tools** installs small apps from GitHub or a local folder. Each tool is a repo with `tool.json`
 (`id`, `name`, `start`, `health`, `default_port`, `env`), runs on a loopback port and opens in an
@@ -156,7 +163,7 @@ iframe inside the dashboard. Credentials are entered in the tool's own Settings,
 
 Bundled sample: `tools/git-tool/` (branches, PRs/issues, commit/push workflow, discussions, repo discovery).
 
-### 9. Agent bridge (Open WebUI)
+### 8. Agent bridge (Open WebUI)
 
 `agent-bridge` is a separate `:8083` service that runs Claude Code as a real agent from a chat UI:
 
@@ -180,23 +187,20 @@ Permissions: `plan` (read-only), `edit` (edits inside workdir), `auto`, `ci`, `b
 `allow_bypass` is on). Headless runs have no interactive prompt: anything needing approval is denied
 and the reason is shown in chat.
 
-### 10. Skills
+### 9. Skills
 
-**Launcher → Skills**: choose Claude Code/Codex, Global/Project, and the Installed/Browse tab.
-Install uses `npx skills@1.7.0 --copy`; toggling moves a skill to `.disabled/`. Project scope is
-fenced by `allowed_roots`. Marketplace installs need Node 22.20+.
+Open the **Skills** tab: pick a project folder (with recent-folder shortcuts) for project-level
+skills, or leave it blank for global skills. Choose Claude Code/Codex, Global/Project, and the
+Installed/Browse tab. Install uses `npx skills@1.7.0 --copy`; toggling moves a skill to
+`.disabled/`. Project scope is fenced by `allowed_roots`. Marketplace installs need Node 22.20+.
 
-### 11. Launcher and client integration
+### 10. IDE integrations
 
-**Agent launcher** configures and opens:
-
-- **Claude Code (Terminal)** / **Codex**
-- **VS Code / VSCodium / Cursor** (auto-detected via `PATH`)
-
-key-router writes only its managed entries (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
-`ANTHROPIC_MODEL=kr-claude` + `modelPicker`; `model_provider = "key-router"`,
-`model_catalog_json`). **Settings → Client integration → Remove key-router** removes only those
-entries and keeps your own config.
+VS Code, VSCodium and Cursor live in **Client integration → Connect clients** alongside Claude Code
+and Codex. Connect writes only `claudeCode.disableLoginPrompt` (Claude Code extension sign-in prompt override)
+into that editor's User settings; reload the IDE window to apply. Codex extension has no equivalent
+setting and relies on the Codex connection. Remove deletes that managed key and leaves other editor
+settings untouched. The legacy Agent launcher (terminal/IDE/Git-repo launching) was removed.
 
 ## Configuration files
 
@@ -204,7 +208,7 @@ entries and keeps your own config.
 | --- | --- |
 | `.env` | `HOST` / `PORT` (default `127.0.0.1` / `8082`) |
 | `secrets.json` | API keys, custom keys, base URL overrides, `tool_keys` (gitignored, `0600`) |
-| `config.json` | `model_mappings`, `custom_providers`, `runtime`, `image_limits`, `notifications` |
+| `config.json` | shared `client_models` (`default_model`, `selected`), legacy `model_mappings`, `custom_providers`, `runtime`, `image_limits`, `notifications` |
 | `agents.json` | Agent bridge config and `allowed_roots` (gitignored; template `agents.example.json`) |
 
 Architecture, module map, request flows and invariants: [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -221,4 +225,4 @@ Adding a provider in code: see [provider/CUSTOM_PROVIDER_GUIDE.md](provider/CUST
 
 ## License
 
-MIT — see [LICENSE](LICENSE). © 2026 [huynhhoang04](https://github.com/momadhuynh04)
+MIT — see [LICENSE](LICENSE). © 2027 [huynhhoang04](https://github.com/momadhuynh04)

@@ -5,11 +5,11 @@ All notable changes to **key-router**. The format follows [Keep a Changelog](htt
 The version shown in the dashboard is `APP_VERSION` in `webui/src/App.tsx`; bump it together with the
 matching section here. Releases before 0.1.32 are tracked in git history (`git log --oneline`).
 
-## [0.1.35] — 2026-12-26
+## [0.1.35] — 2026-12-31
 
 ### Added
 
-- **Built-in Command Code provider** (`commandcode`, part of #16) — `CommandCodeProvider`
+- **Built-in Command Code provider** (`commandcode`) — `CommandCodeProvider`
   inherits `OpenAIBaseProvider`, uses `https://api.commandcode.ai/provider/v1` as its default base
   URL (overridable in Settings) and owns `secrets.json::keys.commandcode` so it no longer has to
   be a hand-made custom provider. Direct addressing keeps slashes in the model id
@@ -24,27 +24,45 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   the default WAV is generated on first use, and custom wav/mp3/ogg/flac files (max 2 MiB) can be
   uploaded, selected, previewed with **Play test** and deleted. Playback uses
   paplay/pw-play/aplay/ffplay/mpv on Linux, afplay on macOS, winsound/ffplay on Windows.
-- **Codex model passthrough** — Codex now shows the actual routed model instead of its bundled
-  GPT default. key-router generates `~/.codex/key-router-models.json` from
-  `config.json::model_mappings` and points `~/.codex/config.toml::model_catalog_json` at it, so a
-  route like `codex -> commandcode/deepseek/deepseek-v4.1-flash` appears in the Codex model
-  picker/status as `deepseek-v4.1-flash (kr-commandcode)`. Entries clone tool/shell metadata and
-  instructions from `~/.codex/models_cache.json` (with a built-in fallback) so code mode,
-  `exec_command`/`apply_patch`, context window and instructions keep working; distinct routes
-  are listed, a configured Codex `model` slug is preserved, and the catalog is refreshed on Codex
-  setup, route save, context-window save and proxy startup. Uninstall removes only key-router's
-  `model_catalog_json` and catalog file. (Codex ignores `response.model`, and a mismatched
-  `openai-model` header makes it emit a false "high-risk cyber activity" warning — the catalog is
-  the real contract.)
-- **Claude Code model label** — Claude Code now shows the routed model too (e.g.
-  `deepseek-v4.1-flash (kr-commandcode)` instead of `Fable 5.1`). key-router writes a managed
-  `modelPicker` row plus `ANTHROPIC_MODEL=kr-claude` into `~/.claude/settings.json`; prefixed
-  aliases still resolve through the matched key-router route. `behavesAs` maps the user's selected
-  family (`claude-fable-5-1`, `claude-sonnet-4-6`, `claude-opus-4-8`, `claude-haiku-4-5`) so
-  Claude Code keeps its prompt profile and context defaults without an "unrecognized model"
-  warning. Existing `model`, permissions, `modelSettings` and user picker rows are preserved; the
-  label refreshes on setup, route save and proxy startup; uninstall removes only the managed row
-  and env entry (keeping a user's own `ANTHROPIC_MODEL` value).
+- **Client integration / direct model exposure** — the dashboard's **Model routing** tab is
+  replaced by a **Client integration** tab with the restored key-router banner, one **Connect
+  clients** box for Claude Code + Codex (Connect both / Sync both / Remove key-router, plus
+  per-client Remove links), and one
+  **shared model pool** for both clients. The pool shows the **Default model** name above and picks it from
+  the searchable model list with green toggle switches (default only among exposed models),
+  **Expose all** / **Only default** and a filter. Models are addressed as direct
+  `<provider>/<model>` ids; refreshable provider lists come from `/api/available-models?force=true`.
+  New API: `GET /api/client-integration`, `PUT /api/client-integration`,
+  `POST /api/client-integration/{client}/sync`, `POST /api/client-integration/{client}/connect`.
+  Each client status now includes `installed` (CLI binary or client state directory). Connect
+  clients always shows both rows — **Connected**, **Not connected**, or **Not installed** —
+  and uninstalled clients cannot be connected (the connect API rejects them with HTTP 400).
+  Connect/Sync labels and Remove targets follow the installed/connected clients.
+- **Shared model config** — `config.json::client_models` stores one shared `default_model` +
+  `selected` list (legacy per-client configs migrate automatically); saving also keeps legacy
+  `model_mappings` family routes in sync for bridge agents and old aliases (`claude`, `codex`).
+  `AgentModal` now accepts direct `provider/model` ids via a datalist instead of routing aliases.
+- **Model pickers in both clients** — Claude Code gets one managed `modelPicker` row per exposed
+  direct model (with `behavesAs` chosen from the target family, default Sonnet) and a managed
+  default `model`, with any managed `ANTHROPIC_MODEL` env override removed so `/model` switching
+  actually works. Codex gets a catalog containing one direct-slug entry per exposed model;
+  `model_catalog_json`, `model` (when missing/legacy), and context-window sync are refreshed on
+  connect/save/sync/setup/startup. Uninstall removes managed rows/default model/catalog only.
+  (Codex ignores `response.model`, and a mismatched `openai-model` header makes it emit a false
+  "high-risk cyber activity" warning — the catalog is the real contract.)
+- **IDE integrations in Connect clients** — Connect clients now lists Claude Code, Codex, VS Code,
+  VSCodium and Cursor (always visible with **Connected**, **Not connected**, or **Not installed**;
+  uninstalled clients cannot be connected, enforced by the API with HTTP 400). IDE connect writes
+  only `claudeCode.disableLoginPrompt` in that editor's User settings, each row has its own Remove,
+  and uninstalling Claude Code no longer clears IDE integrations. `GET /api/client-integration`
+  reports an `ides` map with `installed` / `configured` / `config_path`.
+- **Sidebar quick status + client icons** — the sidebar status block is now a collapsible
+  **Quick status** panel showing proxy, bridge and all five clients (Claude Code, Codex, VS Code,
+  VSCodium, Cursor) with green/grey status dots and their real icons, synced with Client
+  integration. The WebUI favicon/web icon is the transparent key mark.
+- **Skills tab replaces Agent launcher** — the legacy launcher UI and launch endpoints were removed.
+  The tab is now **Skills** with a project-folder selector (path input, Browse, and remembered
+  `recent_dirs`) feeding project-level skill management; `POST /api/recent-dirs` remembers folders.
 - **Codex context window setting** — Codex decides auto-compaction from its own
   `model_context_window`, not from the proxy, while the routed backend (`codex` → any custom
   provider model) can have a very different window. **Settings → Runtime → Codex context window**
@@ -78,23 +96,126 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 - **OpenRouter mandatory-reasoning diagnostics** — the adapters query `/v1/model/<id>` once per
   model (cached for an hour, failures treated as non-mandatory) to learn whether reasoning can be
   disabled. See the fixes below for how that is applied.
+- **OpenAI model listing (`GET /v1/models`)** — `/v1/models` now returns exposed direct
+  `provider/model` slugs and legacy aliases in OpenAI list format for generic OpenAI clients and
+  Codex probes.
+
+
+### Removed
+
+- **Built-in web search** — removed `proxy/websearch.py`, the `web_search` tool injection and
+  streaming interceptor, Claude Code `WebSearch` side-query handling, the Settings → Web search
+  card/endpoints, the Test lab `web-search` scenario, associated tests, and documentation. MCP
+  servers and client tools now pass through unchanged; no search backend ships in the proxy.
+- **Legacy Agent launcher** — removed the launcher target/mode picker, Git-repo clone/launch flow,
+  terminal/IDE launch buttons and `/api/launch`, `/api/codex-launch`, `/api/ide-launch`,
+  `/api/ide-setup` endpoints. Client/IDE setup now lives in Client integration; project folders
+  remain available for Skills.
+
+### Changed
+
+- Default dashboard tab is **Client integration**; Settings no longer duplicates client controls.
+  Client/IDE setup writes only key-router-managed client config; the dashboard version is
+  **0.1.35**.
+- **Flat dashboard styling** — removed rounded card boxes across all tabs and replaced them with
+  line-separated sections (`border-b` / `divide-y`); sidebar navigation, alerts and modals follow
+  the same flat style, with the key-router banner compact and unboxed on Client integration.
+- **Dashboard color themes** — Settings → Appearance now switches between **Default** (graphite +
+  sky), **Night blue** (deep navy + blue) and **Soft pink** (blush + rose). Colors are driven by CSS
+  variables (`tailwind.config.js` + `index.css`), persist in `localStorage` and apply immediately.
+- **Normalized `config.json` & symmetric client detection** — added `config/store.py` for shared
+  atomic writes, canonical key ordering, and startup migration. `client_models` is now the single
+  source of truth (`ModelMapper` derives `claude`/`codex` family fallbacks from
+  `client_models.default_model`, pruning redundant `model_mappings` duplicates while keeping
+  explicit custom aliases). Replaced legacy split `ide_detected` + `codex_cli_detected` with a
+  unified `detected: { clients: { claude, codex }, ides: { ... } }` block (IDEs now report both
+  `supports_claude_extension` and `supports_codex_extension`), added `/api/clients-detect` and
+  `/api/claude-detect`, and updated the Agent launcher UI to detect and display both Claude Code
+  and Codex CLIs symmetrically.
 
 ### Fixed
 
+- **Codex 0.180 native tool mode & atomic config/catalog writes** — generated
+  `~/.codex/key-router-models.json` now forces standard non-proprietary Codex mode
+  (`tool_mode: null`, `use_responses_lite: false`, `prefer_websockets: false`,
+  `supports_search_tool: false`, `shell_type: "unified_exec"`, `apply_patch_tool_type: "freeform"`)
+  instead of cloning `code_mode_only`, so Codex exposes native top-level tools (`exec_command`,
+  `write_stdin`, `apply_patch`, `view_image`). Both `config.toml` and catalog writes are atomic
+  (`mkstemp` + `os.replace`, Windows-safe), corrupt `config.toml` is refused instead of overwritten,
+  and the TOML serializer preserves dates, inline tables, and `[[array-of-tables]]`.
+- **Pre-stream upstream error codes & `/v1/responses` stream hardening** — streaming passthrough on
+  `/v1/responses`, `/v1/messages`, and `/v1/chat/completions` now peeks the first upstream event
+  (`peek_stream`) before returning HTTP 200 SSE so immediate 4xx/429/5xx failures return real HTTP
+  status JSON (stopping Codex's 5× transient stream retries). Fixed non-streaming `/v1/responses`
+  returning `None` when `stream_mode="stream"`, tracked concurrent parallel/interleaved tool calls
+  by Anthropic block index in `_ResponsesStreamState` and OpenAI streaming, added
+  `response.in_progress` and `response.custom_tool_call_input.done` events, raw-patch salvage on
+  broken JSON wrappers, premature-EOF item cleanup, and keepalive pings during buffered Responses
+  retries.
+- **Claude Code 2.1.35x & Anthropic-native adapters** — unified wire serialization
+  (`anthropic_wire_body`), HTTP-200 error envelope detection (`parse_anthropic_response`), and SSE
+  parsing (`iter_anthropic_sse_lines`, tolerating `data:{...}` without spaces and raising on
+  in-stream `error` or empty streams) across OpenRouter, DeepSeek, and custom Anthropic providers.
+  Forwarded `anthropic-beta` headers to Claude targets while stripping Claude-only beta/server
+  fields (`output_config`, `context_management`, `defer_loading`, `adaptive` thinking, unsigned
+  thinking blocks) for non-Claude shims, coerced `null` usage counters to `0`, switched
+  `/v1/messages/count_tokens` to `estimate_anthropic_tokens()` (with `100` empty-body fallback),
+  preserved `redacted_thinking` for Claude targets, and raised native adapter timeouts to 300s.
+- **OpenAI-compatible & Google AI Studio (Gemini) adapters** — fixed `NameError` (`re`) in JSON
+  schema sanitizers, filtered Anthropic server tools, supported `thinking: {"type": "adaptive"}` +
+  `output_config.effort`, `tool_choice: "none"`, `disable_parallel_tool_use`, `document` blocks,
+  and `tool_result.is_error`, and added one-shot 400/422 retry stripping rejected vendor fields
+  (`stream_options`, `thinking`, `chat_template_kwargs`, `enable_thinking`, `reasoning_effort`,
+  `parallel_tool_calls`). Hardened OpenAI streaming block indices, nullable fields, whitespace in
+  reasoning deltas, and `_ThinkTagSplitter` (preserving literal `</think>` in code) while stopping
+  `reasoning_content` from leaking into visible text on tool turns. Overhauled Gemini turn grouping
+  (`functionResponse` grouped before `<system-reminder>` text/media, interrupted tool-call repair),
+  schema sanitizing (nullable arrays/unions, empty properties), `thought` parts → `thinking`
+  blocks, `promptFeedback.blockReason` in streams, bounded LRU `thoughtSignature` cache + Gemini 3
+  fallback, and removed hardcoded `/tmp/key-router-*.json` debug dumps.
+- **Context recovery, errors & reliability layers** — parsed Gemini JSON-array error payloads,
+  stopped `max_tokens` validation errors from being misclassified as `context_length_exceeded`,
+  fixed mixed `tool_result` + text turn grouping and signed-thinking preservation during context
+  shrinking, enabled shrinking long single-turn agent tool loops, recovered first-event SSE context
+  overflows, recognized Codex compaction markers in `system`, added the `commandcode` image-limits
+  route key, handled case-insensitive `;base64` data URLs, and made `rate_limit.py` locks
+  event-loop-safe.
+- **Notification false-trigger hardening** — turn-finish notifications now filter out subagents
+  (`SubagentHandback` tool/reminder, `x-claude-code-parent-agent-id`, `x-openai-subagent`,
+  `x-codex-parent-thread-id`), background/post-turn auxiliary calls (Claude Code `extractMemories`,
+  `x-claude-code-auxiliary-type`, `x-claude-code-compaction`, `x-claude-runner-nested-call`; Codex
+  `x-codex-guardian`, `x-openai-memgen-request`, rollout summaries, title generation),
+  `tool_choice: "none"`, and structured JSON-schema calls. All three ingresses also require a clean
+  `message_stop` (no mid-stream error or premature EOF), non-empty visible non-commentary text, and
+  a terminal `stop_reason` (never `tool_use`, `max_tokens`, or `pause_turn`).
+- **Weak models calling Codex `custom exec`** — the proxy maps Codex's freeform
+  `custom exec` tool to `exec_command`, but it kept the original JavaScript/freeform
+  description alongside the shell `cmd` schema. Models such as `mimo-v2.6-flash` then
+  called `exec` with `{"code": ...}` / `{}`, which surfaced as a bare `function_call`
+  named `exec`; Codex rejected it as `tool exec invoked with incompatible payload` and
+  returned synthetic `aborted` outputs, causing the model to loop and emit raw
+  `<tool_call>` text. `exec_command` now carries a shell description, and any
+  hallucinated `exec` / `functions.exec` call is round-tripped as Codex's freeform
+  `custom_tool_call` (`input`/`code` extracted as the JS source).
+- **Codex `config.toml` TOML escaping** — the minimal TOML serializer wrote keys such as
+  `browser@openai-bundled` unquoted (`[plugins.browser@openai-bundled]`), which is invalid TOML
+  and made Codex CLI / the VS Code extension fail with "Error loading config.toml". Keys outside
+  bare `[A-Za-z0-9_-]+` are now JSON-quoted in both scalar assignments and table headers; a
+  round-trip test covers element/namespace table keys.
+- **Claude Code rendered duplicate replies with thinking** — OpenAI-compatible streams kept the
+  `thinking` content block open while opening the `text`/`tool_use` block and closed them in
+  reverse order, which broke Claude Code's stream renderer (duplicated text + thinking blocks).
+  `OpenAIBaseProvider.stream` now closes the thinking block before starting text/tool blocks, so
+  Anthropic content-block start/delta/stop events are sequential again.
+- **OpenRouter upstream error detail** — `parse_error_payload` now unwraps OpenRouter's
+  `error.metadata.raw` (and `provider_name`), so a generic `Provider returned error` surfaces the
+  actual provider cause (e.g. `Nvidia: content safety screening is temporarily unavailable`) in the
+  proxy log and Codex error message.
 - **Notification sound after every model call** — the finish chime now fires only for a real
   agent request (`turn_detection.should_notify`: at least one non-web tool, not a compaction, not
   a Claude Code side query) whose response ends without a tool call. Claude Code's auto-mode
   classifier and WebSearch side queries, title helpers and Codex compaction requests no longer
   trigger it. Responses tool-item detection also covers every `*_call` item.
-- **Web search redesigned without SearXNG** — the built-in backend uses Bing RSS with a Bing HTML
-  fallback (no API key, no container, no URL to configure). The function tool is now `web_search`
-  (`web_search_xng`/`websearch`/`WebSearch` remain aliases) and works in both stream modes:
-  `websearch.stream_with_search` suppresses only the search tool blocks and re-calls the provider
-  inside the same client stream, so normal turns still stream token-by-token. Claude Code's built-in
-  `WebSearch` side query (`web_search_20250305`) is answered directly with synthetic
-  `server_tool_use` + `web_search_tool_result` blocks (with domain filtering), so it no longer
-  returns empty `No links found` results. Settings → Web search now just shows status/probe and
-  the old SearXNG URL setting/endpoints were removed.
 - **Documentation split** — `README.md` is now a concise English installation/feature guide with
   all screenshots removed; the architecture declaration, module map, request flows and storage
   files live in `ARCHITECTURE.md` (linked from README and AGENTS). CHANGELOG and test counts
@@ -228,9 +349,9 @@ default `28000000`, per-route override supported):
 ### Tested with
 
 - Arch Linux, Python **3.14.6**
-- Claude Code **2.1.319** (CLI) and **2.1.358** (VS Code extension)
-- Codex **0.180.0-alpha.5.1** (VS Code extension) and **0.149.0** (CLI)
-- `python -m pytest` — **601 passed**
+- Claude Code **2.1.319** (CLI) and **2.1.358** (VS Code/VSCodium extension — live E2E verified)
+- Codex **0.180.0-alpha.5.1** (VSCodium extension — live `exec_command` & `apply_patch` E2E verified) and **0.179.0** (VS Code extension)
+- `python -m pytest` — **610 passed**
 - `webui`: `npm run build` + `npm run lint` (0 warnings, 0 errors)
 
 ## [0.1.34] — 2026-12-08

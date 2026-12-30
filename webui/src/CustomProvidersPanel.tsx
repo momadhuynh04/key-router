@@ -66,21 +66,21 @@ export default function CustomProvidersPanel({ providers, mappings, onRefresh, o
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="flex flex-wrap items-start justify-between gap-4 mb-5">
           <div>
             <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Custom providers</h2>
             <p className="text-sm text-text-secondary mt-1.5 max-w-2xl leading-relaxed">
-              Bring your own OpenAI-compatible or Anthropic-native endpoint. Routes on the Model routing tab can target these providers.
+              Bring your own OpenAI-compatible or Anthropic-native endpoint. Expose its models in the Client integration tab.
             </p>
           </div>
           <button onClick={openAdd} className="rounded-full border border-border bg-surface-850 hover:bg-surface-800 text-text-secondary text-xs font-medium px-4 py-1.5 transition-colors">+ Add provider</button>
         </div>
 
-        {error && <div className="text-sm text-danger rounded-lg bg-danger/10 border border-danger/20 p-3 mb-4">{error}</div>}
+        {error && <div className="text-sm text-danger border-l-2 border-danger pl-3 py-1 mb-4">{error}</div>}
 
         {ids.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface-850 py-10 text-center text-sm text-text-muted">
+          <div className="border-y border-dashed border-border py-10 text-center text-sm text-text-muted">
             No custom providers yet. Add one to route Claude Code or Codex to your own API.
           </div>
         ) : (
@@ -93,9 +93,9 @@ export default function CustomProvidersPanel({ providers, mappings, onRefresh, o
               const headers: Record<string, string> = p.headers || {}
               const headerNames = Object.keys(headers)
               return (
-                <div key={id} className="rounded-xl border border-border bg-surface-850 overflow-hidden">
+                <div key={id} className="border-b border-border">
                   <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-                    <button onClick={() => setExpandedId(expanded ? null : id)} aria-expanded={expanded} aria-label={expanded ? 'Collapse provider' : 'Expand provider'} className="shrink-0 rounded-md p-1 text-text-muted hover:bg-white/[0.06] hover:text-text-secondary transition-colors">
+                    <button onClick={() => setExpandedId(expanded ? null : id)} aria-expanded={expanded} aria-label={expanded ? 'Collapse provider' : 'Expand provider'} className="shrink-0 rounded-md p-1 text-text-muted hover:bg-surface-800/60 hover:text-text-secondary transition-colors">
                       <Chevron open={expanded} />
                     </button>
                     <span className="text-sm font-medium text-text-primary">{p.display_name || id}</span>
@@ -119,7 +119,7 @@ export default function CustomProvidersPanel({ providers, mappings, onRefresh, o
                   </div>
 
                   {expanded && (
-                    <div className="border-t border-border bg-surface-900/40 px-4 py-4 space-y-4">
+                    <div className="border-t border-border px-4 py-4 space-y-4">
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div>
                           <p className="text-[11px] font-medium tracking-widest uppercase text-text-muted mb-1">Base URL</p>
@@ -183,7 +183,7 @@ export default function CustomProvidersPanel({ providers, mappings, onRefresh, o
                           </div>
                         )}
                         {routes.length > 0 && (
-                          <p className="text-xs text-text-muted mt-2">Delete is blocked while routes reference this provider. Repoint or remove them on the Model routing tab.</p>
+                          <p className="text-xs text-text-muted mt-2">Delete is blocked while routes/models reference this provider. Remove or repoint them in Client integration first.</p>
                         )}
                       </div>
                     </div>

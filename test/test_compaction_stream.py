@@ -77,7 +77,6 @@ def test_compaction_stream_is_not_retried(mock_get_provider):
 @patch("proxy.server.provider_router.get_provider")
 def test_slow_upstream_emits_keepalive_pings(mock_get_provider, monkeypatch):
     monkeypatch.setattr("proxy.routers.anthropic.STREAM_KEEPALIVE_SECONDS", 0.01)
-    monkeypatch.setattr("proxy.websearch.configured", lambda: False)
     mock_provider = AsyncMock()
     mock_provider.translate_request = AsyncMock(return_value={})
 

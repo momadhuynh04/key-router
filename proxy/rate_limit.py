@@ -20,36 +20,44 @@ class RateLimitError(Exception):
 
 
 _lock: asyncio.Lock | None = None
+_lock_loop: asyncio.AbstractEventLoop | None = None
 _stamps: Deque[float] = deque()
 _last_rpm = 0
 
 
 def _get_lock() -> asyncio.Lock:
-    global _lock
-    if _lock is None:
+    global _lock, _lock_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _lock is None or _lock_loop is not loop:
         _lock = asyncio.Lock()
+        _lock_loop = loop
     return _lock
 
 
 def reset() -> None:
     """Drop the sliding window (used by tests and when the limit changes)."""
-    global _last_rpm
+    global _last_rpm, _lock, _lock_loop
     _stamps.clear()
     _last_rpm = 0
+    _lock = None
+    _lock_loop = None
 
 
 async def acquire() -> None:
     """Reserve an upstream call slot, holding the request until the window has room."""
     global _last_rpm
-    runtime = get_runtime()
-    rpm = int(runtime["rate_limit_rpm"])
-    max_wait = float(runtime["rate_limit_max_wait_sec"])
-    if rpm <= 0:
-        return
-    lock = _get_lock()
     waited = 0.0
     logged = False
     while True:
+        runtime = get_runtime()
+        rpm = int(runtime["rate_limit_rpm"])
+        max_wait = float(runtime["rate_limit_max_wait_sec"])
+        if rpm <= 0:
+            return
+        lock = _get_lock()
         async with lock:
             if rpm != _last_rpm:
                 _stamps.clear()
@@ -60,7 +68,7 @@ async def acquire() -> None:
             if len(_stamps) < rpm:
                 _stamps.append(now)
                 return
-            wait = WINDOW_SECONDS - (now - _stamps[0])
+            wait = max(0.01, WINDOW_SECONDS - (now - _stamps[0]))
         if waited + wait > max_wait:
             raise RateLimitError(
                 f"Rate limit reached ({rpm} requests/minute) and the request waited "
@@ -79,7 +87,7 @@ class RateLimitedProvider:
     """Delegates to the real provider, reserving a rate-limit slot per upstream call.
 
     Wrapping at the ingress boundary keeps the count honest: agentic retries and the
-    web-search re-calls all go through `stream` / `generate`.
+    retries and any nested provider calls go through `stream` / `generate`.
     """
 
     def __init__(self, inner: Any):

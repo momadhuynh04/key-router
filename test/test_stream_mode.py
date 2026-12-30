@@ -26,8 +26,6 @@ def _stream_events(text: str):
 
 @pytest.fixture
 def runtime(monkeypatch):
-    monkeypatch.setattr("proxy.websearch.configured", lambda: False)
-
     def _set(mode: str, rpm: int = 0):
         values = {"stream_mode": mode, "rate_limit_rpm": rpm, "rate_limit_max_wait_sec": 120}
         monkeypatch.setattr("proxy.routers.anthropic.get_runtime", lambda: values)
@@ -169,12 +167,43 @@ def test_messages_stream_surfaces_upstream_error(mock_get_provider, runtime):
 
     mock_get_provider.return_value = FailingProvider()
 
+    response = client.post("/v1/messages", json={
+        "model": "claude",
+        "messages": [{"role": "user", "content": "go"}],
+        "stream": True,
+    })
+
+    # Pre-stream failures surface as real HTTP error JSON (not HTTP 200 SSE)
+    # so Claude Code SDK retries/backoffs and auto-compact triggers work properly.
+    assert response.status_code == 500
+    payload = response.json()
+    assert payload["type"] == "error"
+    assert "nim quota exceeded" in payload["error"]["message"]
+
+
+@patch("proxy.server.provider_router.get_provider")
+def test_messages_midstream_error_emits_sse_error_event(mock_get_provider, runtime):
+    runtime("stream")
+
+    class MidstreamFailingProvider:
+        async def translate_request(self, request, *args, **kwargs):
+            return {}
+
+        async def stream(self, body):
+            yield SSEEvent(event="message_start", data={
+                "type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 2}},
+            })
+            raise RuntimeError("Upstream error: connection reset mid-stream")
+
+    mock_get_provider.return_value = MidstreamFailingProvider()
+
     with client.stream("POST", "/v1/messages", json={
         "model": "claude",
         "messages": [{"role": "user", "content": "go"}],
         "stream": True,
     }) as response:
+        assert response.status_code == 200
         body = "".join(response.iter_text())
 
     assert "event: error" in body
-    assert "nim quota exceeded" in body
+    assert "connection reset mid-stream" in body

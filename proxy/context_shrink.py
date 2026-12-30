@@ -95,25 +95,40 @@ def trim_large_text(request: AnthropicRequest, cap: int = TEXT_CHAR_CAP) -> bool
         new_blocks = []
         message_changed = False
         for block in content:
-            if isinstance(block, dict) and block.get("type") in ("text", "thinking"):
-                key = "text" if block.get("type") == "text" else "thinking"
-                value = block.get(key)
+            if isinstance(block, dict) and block.get("type") == "text":
+                value = block.get("text")
                 if isinstance(value, str) and len(value) > cap:
-                    new_blocks.append({**block, key: _truncate_string(value, cap)})
+                    new_blocks.append({**block, "text": _truncate_string(value, cap)})
+                    message_changed = True
+                    continue
+            elif isinstance(block, dict) and block.get("type") == "thinking":
+                value = block.get("thinking")
+                if isinstance(value, str) and len(value) > cap:
+                    if block.get("signature"):
+                        # Never mutate a signed thinking block in place (Anthropic rejects
+                        # mismatched signatures with HTTP 400). Drop it if other blocks remain.
+                        message_changed = True
+                        continue
+                    new_blocks.append({**block, "thinking": _truncate_string(value, cap)})
                     message_changed = True
                     continue
             new_blocks.append(block)
         if message_changed:
+            if not new_blocks:
+                new_blocks = [{"type": "text", "text": "[thinking omitted to fit context window]"}]
             message.content = new_blocks
             changed = True
     return changed
 
 
-def _content_is_tool_result_only(content: Any) -> bool:
+def _has_tool_result(content: Any) -> bool:
+    """True when a user message carries any `tool_result` block (even alongside
+    `<system-reminder>` text or images). Keeping it attached to the preceding
+    assistant `tool_use` prevents creating orphan `tool_result` blocks.
+    """
     return (
         isinstance(content, list)
-        and bool(content)
-        and all(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+        and any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
     )
 
 
@@ -121,7 +136,7 @@ def _turn_groups(messages) -> List[List[Any]]:
     groups: List[List[Any]] = []
     current: List[Any] = []
     for message in messages:
-        starts_new = message.role == "user" and not _content_is_tool_result_only(message.content)
+        starts_new = message.role == "user" and not _has_tool_result(message.content)
         if starts_new and current:
             groups.append(current)
             current = [message]
@@ -132,10 +147,42 @@ def _turn_groups(messages) -> List[List[Any]]:
     return groups
 
 
+def _drop_oldest_tool_exchanges_in_single_turn(request: AnthropicRequest, keep_tail_pairs: int = 2) -> bool:
+    """When a session is one long agentic turn (1 user prompt + many assistant/tool_result
+    exchanges), drop the oldest complete assistant(tool_use) + user(tool_result) pairs
+    while keeping the original user prompt and the most recent tool exchanges intact.
+    """
+    msgs = list(request.messages or [])
+    if len(msgs) <= 1 + keep_tail_pairs * 2:
+        return False
+    # Identify atomic pairs starting after index 0: (assistant, user[tool_result])
+    pairs: List[tuple[int, int]] = []
+    i = 1
+    while i < len(msgs):
+        if msgs[i].role == "assistant":
+            end = i + 1
+            while end < len(msgs) and msgs[end].role == "assistant":
+                end += 1
+            if end < len(msgs) and msgs[end].role == "user" and _has_tool_result(msgs[end].content):
+                pairs.append((i, end + 1))
+                i = end + 1
+                continue
+        i += 1
+    if len(pairs) <= keep_tail_pairs:
+        return False
+    drop_n = max(1, (len(pairs) - keep_tail_pairs) // 2 or 1)
+    drop_n = min(drop_n, len(pairs) - keep_tail_pairs)
+    drop_indices = set()
+    for start, stop in pairs[:drop_n]:
+        drop_indices.update(range(start, stop))
+    request.messages = [m for idx, m in enumerate(msgs) if idx not in drop_indices]
+    return True
+
+
 def drop_oldest_turns(request: AnthropicRequest, keep_groups: int = 1) -> bool:
     groups = _turn_groups(list(request.messages or []))
     if len(groups) <= keep_groups:
-        return False
+        return _drop_oldest_tool_exchanges_in_single_turn(request)
     drop_count = min(max(1, len(groups) // 2), len(groups) - keep_groups)
     request.messages = [message for group in groups[drop_count:] for message in group]
     return True
@@ -144,7 +191,7 @@ def drop_oldest_turns(request: AnthropicRequest, keep_groups: int = 1) -> bool:
 def keep_last_turn_only(request: AnthropicRequest) -> bool:
     groups = _turn_groups(list(request.messages or []))
     if len(groups) <= 1:
-        return False
+        return _drop_oldest_tool_exchanges_in_single_turn(request, keep_tail_pairs=1)
     request.messages = list(groups[-1])
     return True
 

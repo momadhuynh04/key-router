@@ -14,8 +14,12 @@ from config.codex_config import (
     uninstall_codex_config,
 )
 from config.custom_providers import get_api_key_for_provider, load_custom_providers
-from proxy import websearch
-from proxy.server_helpers import claude_code_configured, uninstall_claude_code
+from proxy.server_helpers import (
+    IDE_DEFINITIONS,
+    claude_code_configured,
+    uninstall_claude_code,
+    uninstall_ide_settings,
+)
 
 router = APIRouter()
 
@@ -112,7 +116,6 @@ def _settings_dto() -> Dict[str, Any]:
     return {
         "keys": keys,
         "base_urls": base_urls,
-        "web_search": {"provider": "builtin"},
         "runtime": runtime_settings.get_runtime(),
         "notifications": notifications.get_settings(),
         "image_limits": image_limits.get_limits(),
@@ -194,12 +197,6 @@ async def reset_base_url(name: str):
     secrets_store.reset_builtin_base_url(name)
     _invalidate_caches()
     return _settings_dto()
-
-
-@router.get("/api/settings/web-search/status")
-async def web_search_status():
-    """Run a real query through the built-in search backend."""
-    return await websearch.probe()
 
 
 @router.put("/api/settings/runtime")
@@ -287,5 +284,8 @@ async def uninstall_integration(target: str):
         uninstall_codex_config()
         remove_codex_env_var()
     else:
-        raise HTTPException(status_code=404, detail=f"Unknown integration '{target}'")
+        ide = next((ide for ide in IDE_DEFINITIONS if ide["id"] == target), None)
+        if not ide:
+            raise HTTPException(status_code=404, detail=f"Unknown integration '{target}'")
+        uninstall_ide_settings(ide["config_dir"])
     return _settings_dto()

@@ -13,6 +13,8 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from config.available_models import get_available_models as _available_models, invalidate_available_models
+from config import client_models
 from config.logging import log_warn
 from config.model_map import model_mapper
 from config.recent_dirs import add_recent_dir, load_recent_dirs
@@ -21,40 +23,21 @@ from config.codex_config import setup_codex_config, persist_codex_env_var, get_c
 import proxy.server_helpers as _helpers
 from proxy.server_helpers import (
     IDE_DEFINITIONS,
-    PROXY_URL,
     _save_ide_detection,
-    _get_ide_settings_path,
-    _safe_merge_json,
-    _proxy_env,
-    _setup_claude_env,
-    _setup_ide_settings,
-    _find_linux_terminal,
-    _launch_terminal,
-    _resolve_launch,
 )
 
 router = APIRouter()
-cached_available_models: Dict = {}
-
-
-def invalidate_available_models() -> None:
-    global cached_available_models
-    cached_available_models = {}
 
 
 class ModelMappingRequest(BaseModel):
     source_model: str
     target: str
 
-class LaunchRequest(BaseModel):
-    path: Optional[str] = None
-    repo_url: Optional[str] = None
+class ClientIntegrationRequest(BaseModel):
+    default_model: str = ""
+    selected: list[str] = []
 
-class IDESetupRequest(BaseModel):
-    editors: list[str] = []
-
-class IDELaunchRequest(BaseModel):
-    editor: str
+class RecentDirRequest(BaseModel):
     path: Optional[str] = None
 
 class CodexSetupRequest(BaseModel):
@@ -100,141 +83,155 @@ async def ide_detect_refresh():
     return {"detected": detected}
 
 
-@router.post("/api/ide-setup")
-async def ide_setup(request: IDESetupRequest):
-    results = []
-    claude_changed = _setup_claude_env()
-    results.append({"target": "claude_settings", "configured": claude_changed})
-    codex_changed = setup_codex_config(context_window=get_runtime()["codex_context_window"])
-    persist_codex_env_var()
-    results.append({"target": "codex_config", "configured": codex_changed})
-    import proxy.server as _srv2
-    _det = getattr(_srv2, "_detect_ides", _helpers._detect_ides)
-    detected = await asyncio.to_thread(_det)
-    for ide_def in IDE_DEFINITIONS:
-        if ide_def["id"] in request.editors and ide_def["id"] in detected:
-            if ide_def["supports_claude_extension"]:
-                changed = _setup_ide_settings(ide_def["config_dir"])
-                results.append({"target": ide_def["id"], "configured": changed})
-            else:
-                results.append({"target": ide_def["id"], "configured": False, "note": "IDE does not support Claude Code extension — use terminal inside this IDE with `claude` CLI instead"})
-    return {"status": "success", "results": results}
-
-
-@router.post("/api/ide-launch")
-async def ide_launch(request: IDELaunchRequest):
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    target_cwd = base_dir
-    if request.path and os.path.isdir(request.path):
-        target_cwd = request.path
-    import proxy.server as _srv3
-    _det3 = getattr(_srv3, "_detect_ides", _helpers._detect_ides)
-    _launch_fn = getattr(_srv3, "_launch_ide", _helpers._launch_ide)
-    detected = await asyncio.to_thread(_det3)
-    info = detected.get(request.editor)
-    if not info:
-        raise HTTPException(status_code=404, detail=f"IDE '{request.editor}' not found. Run /api/ide-detect-refresh first.")
-    try:
-        _launch_fn(info["binary"], target_cwd)
-        _remember_launch_dir(request.path)
-        return {"status": "success", "message": f"Launched {info['name']}!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.get("/api/models")
 async def get_models():
     return {"mappings": model_mapper.get_all()}
 
 
-@router.get("/api/available-models")
-async def get_available_models():
-    global cached_available_models
-    if cached_available_models:
-        return cached_available_models
-    from provider.commandcode.adapter import FALLBACK_MODELS as COMMANDCODE_FALLBACK_MODELS
+def _display_home_path(path: str) -> str:
+    home = os.path.expanduser("~").rstrip(os.sep)
+    if path == home:
+        return "~"
+    prefix = home + os.sep
+    if home and path.startswith(prefix):
+        return "~/" + path[len(prefix):].replace(os.sep, "/")
+    return path
 
-    models_data = {
-        "openrouter": [],
-        "deepseekplatform": ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"],
-        "commandcode": list(COMMANDCODE_FALLBACK_MODELS),
+
+def _ide_by_id(client_id: str):
+    return next((ide for ide in IDE_DEFINITIONS if ide["id"] == client_id), None)
+
+
+def _ide_status(ide: Dict) -> Dict:
+    path = _helpers._get_ide_settings_path(ide["config_dir"])
+    installed = getattr(_helpers, "ide_installed", lambda _ide: True)(ide)
+    configured = getattr(_helpers, "ide_configured", lambda _dir: False)(ide["config_dir"])
+    return {
+        "installed": bool(installed),
+        "configured": bool(configured),
+        "config_path": _display_home_path(path),
     }
-    from config.secrets import get_builtin_key, get_builtin_base_url
+
+
+def _client_status(client: str) -> Dict:
+    if client == "claude":
+        configured = _helpers.claude_code_configured()
+        path = _display_home_path(_helpers.claude_settings_path())
+    else:
+        from config.codex_config import codex_configured, get_codex_config_path
+
+        configured = codex_configured()
+        path = _display_home_path(get_codex_config_path())
+    installed = getattr(_helpers, "client_installed", lambda _id: True)(client)
+    return {"installed": bool(installed), "configured": configured, "config_path": path}
+
+
+def _client_integration_state() -> Dict:
+    shared = client_models.get_shared_config()
+    return {
+        "default_model": shared["default_model"],
+        "selected": shared["selected"],
+        "claude": _client_status("claude"),
+        "codex": _client_status("codex"),
+        "ides": {ide["id"]: _ide_status(ide) for ide in IDE_DEFINITIONS},
+    }
+
+
+@router.get("/api/client-integration")
+async def get_client_integration():
+    return _client_integration_state()
+
+
+@router.put("/api/client-integration")
+async def update_client_integration(request: ClientIntegrationRequest):
     try:
-        openrouter_base = get_builtin_base_url("openrouter").rstrip("/")
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(f"{openrouter_base}/v1/models", timeout=5.0)
-            if resp.status_code == 200:
-                data = resp.json()
-                models_data["openrouter"] = [m["id"] for m in data.get("data", [])]
-    except Exception as e:
-        log_warn(f"Error fetching OpenRouter models: {e}")
-        models_data["openrouter"] = ["qwen/qwen-turbo", "meta-llama/llama-3-8b-instruct"]
-    try:
-        deepseek_base = get_builtin_base_url("deepseek_openai").rstrip("/")
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(f"{deepseek_base}/models", headers={"Authorization": f"Bearer {get_builtin_key('deepseek')}"}, timeout=5.0)
-            if resp.status_code == 200:
-                data = resp.json()
-                models_data["deepseekplatform"] = [m["id"] for m in data.get("data", [])]
-            else:
-                models_data["deepseekplatform"] = ["deepseek-chat", "deepseek-reasoner"]
-    except Exception as e:
-        log_warn(f"Error fetching DeepSeek models: {e}")
-        models_data["deepseekplatform"] = ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"]
-    try:
-        google_api_key = get_builtin_key("google")
-        if google_api_key:
-            google_base = get_builtin_base_url("google").rstrip("/")
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(f"{google_base}/models?key={google_api_key}", timeout=5.0)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    ids = []
-                    for m in data.get("models", []):
-                        methods = m.get("supportedGenerationMethods") or []
-                        if "generateContent" in methods:
-                            mid = m.get("name", "")
-                            if mid.startswith("models/"):
-                                mid = mid[len("models/"):]
-                            if mid:
-                                ids.append(mid)
-                    if ids:
-                        models_data["googleaistudio"] = ids
-        if "googleaistudio" not in models_data:
-            models_data["googleaistudio"] = ["gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.5-flash"]
-    except Exception as e:
-        log_warn(f"Error fetching Google models: {e}")
-        models_data.setdefault("googleaistudio", ["gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.5-flash"])
-    try:
-        commandcode_key = get_builtin_key("commandcode")
-        commandcode_base = get_builtin_base_url("commandcode").rstrip("/")
-        if commandcode_key:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(
-                    f"{commandcode_base}/models",
-                    headers={"Authorization": f"Bearer {commandcode_key}"},
-                    timeout=5.0,
-                )
-                if resp.status_code == 200:
-                    ids = [
-                        m["id"]
-                        for m in resp.json().get("data", [])
-                        if isinstance(m, dict) and m.get("id")
-                    ]
-                    if ids:
-                        models_data["commandcode"] = sorted(set(ids))
-    except Exception as e:
-        log_warn(f"Error fetching Command Code models: {e}")
-        models_data["commandcode"] = list(COMMANDCODE_FALLBACK_MODELS)
-    try:
-        from config.custom_providers import load_custom_providers as _load_cp
-        for _pid, _spec in _load_cp().items():
-            models_data[_pid] = [m.get("id") for m in (_spec.get("models") or []) if isinstance(m, dict) and m.get("id")]
-    except Exception:
-        pass
-    cached_available_models = models_data
-    return models_data
+        client_models.save_shared_config(request.default_model, request.selected)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _helpers.sync_claude_model_display(force_default=True)
+    from config.codex_config import sync_codex_model_catalog
+
+    sync_codex_model_catalog(force_default=True)
+    return _client_integration_state()
+
+
+@router.post("/api/client-integration/{client}/sync")
+async def sync_client_integration(client: str):
+    if client in client_models.CLIENTS:
+        if client == "claude":
+            changed = _helpers.sync_claude_model_display(force_default=False)
+        else:
+            from config.codex_config import sync_codex_model_catalog
+
+            changed = sync_codex_model_catalog(force_default=False)
+        return {"changed": bool(changed), **_client_integration_state()}
+    ide = _ide_by_id(client)
+    if not ide:
+        raise HTTPException(status_code=404, detail=f"Unknown client '{client}'")
+    changed = _helpers.sync_ide_settings(ide["config_dir"])
+    return {"changed": bool(changed), **_client_integration_state()}
+
+
+@router.post("/api/client-integration/{client}/connect")
+async def connect_client_integration(client: str):
+    if client in client_models.CLIENTS:
+        label = "Claude Code" if client == "claude" else "Codex"
+        installed = getattr(_helpers, "client_installed", lambda _id: True)(client)
+        if not installed:
+            raise HTTPException(status_code=400, detail=f"{label} is not installed on this machine.")
+        if client == "claude":
+            changed = _helpers.setup_claude_code()
+        else:
+            changed = setup_codex_config(context_window=get_runtime()["codex_context_window"])
+            persist_codex_env_var()
+        return {"changed": bool(changed), **_client_integration_state()}
+    ide = _ide_by_id(client)
+    if not ide:
+        raise HTTPException(status_code=404, detail=f"Unknown client '{client}'")
+    if not _helpers.ide_installed(ide):
+        raise HTTPException(status_code=400, detail=f"{ide['name']} is not installed on this machine.")
+    changed = _helpers._setup_ide_settings(ide["config_dir"])
+    return {"changed": bool(changed), **_client_integration_state()}
+
+
+@router.get("/api/clients-detect")
+async def clients_detect():
+    """Unified detection for CLI clients (Claude Code, Codex) and supported IDEs."""
+    import proxy.server as _srv
+
+    detect_clients_fn = getattr(_srv, "_detect_clients", _helpers._detect_clients)
+    detect_ides_fn = getattr(_srv, "_detect_ides", _helpers._detect_ides)
+    clients, ides = await asyncio.gather(
+        asyncio.to_thread(detect_clients_fn),
+        asyncio.to_thread(detect_ides_fn),
+    )
+    _helpers._save_all_detection(clients, ides)
+    return {"clients": clients, "ides": ides}
+
+
+@router.get("/api/claude-detect")
+async def claude_detect():
+    import proxy.server as _srv
+
+    fn = getattr(_srv, "_detect_client", _helpers._detect_client)
+    detected = await asyncio.to_thread(fn, "claude")
+    _helpers._save_client_detection("claude", detected)
+    return {"detected": detected}
+
+
+@router.get("/api/codex-detect")
+async def codex_detect():
+    import proxy.server as _srv
+
+    fn = getattr(_srv, "_detect_client", _helpers._detect_client)
+    detected = await asyncio.to_thread(fn, "codex")
+    _helpers._save_client_detection("codex", detected)
+    return {"detected": detected}
+
+
+@router.get("/api/available-models")
+async def available_models(force: bool = False):
+    return await _available_models(force=force)
 
 
 @router.get("/api/custom-providers")
@@ -349,7 +346,7 @@ async def update_model(request: ModelMappingRequest):
     return {"status": "success", "mappings": model_mapper.get_all()}
 
 
-def _remember_launch_dir(path: Optional[str]) -> None:
+def _remember_recent_dir(path: Optional[str]) -> None:
     if path and os.path.isdir(path):
         add_recent_dir(path)
 
@@ -359,46 +356,15 @@ async def get_recent_dirs():
     return {"dirs": load_recent_dirs()}
 
 
-@router.post("/api/launch")
-async def launch_claude(request: LaunchRequest):
-    cmd, target_cwd = _resolve_launch(request, "claude")
-    try:
-        _launch_terminal(cmd, target_cwd)
-        _remember_launch_dir(request.path)
-        return {"status": "success", "message": "Launched Claude Code!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/api/codex-detect")
-async def codex_detect():
-    detected = {}
-    binary_path = shutil.which("codex")
-    if binary_path:
-        version = ""
-        try:
-            result = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=10)
-            version = result.stdout.strip().split("\n")[0] if result.returncode == 0 else ""
-        except Exception:
-            pass
-        detected = {
-            "binary": binary_path,
-            "version": version,
-            "name": "Codex CLI",
-            "last_detected": datetime.datetime.now().isoformat()
-        }
-        config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "config.json")
-        data = {}
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                try:
-                    data = json.load(f)
-                except json.JSONDecodeError:
-                    pass
-        data["codex_cli_detected"] = detected
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-    return {"detected": detected}
+@router.post("/api/recent-dirs")
+async def remember_recent_dir(request: RecentDirRequest):
+    if not request.path or not request.path.strip():
+        raise HTTPException(status_code=400, detail="Folder path is required.")
+    resolved = os.path.abspath(os.path.expanduser(request.path.strip()))
+    if not os.path.isdir(resolved):
+        raise HTTPException(status_code=400, detail="Folder does not exist.")
+    _remember_recent_dir(resolved)
+    return {"dirs": load_recent_dirs()}
 
 
 @router.post("/api/codex-setup")
@@ -416,17 +382,6 @@ async def codex_setup(request: CodexSetupRequest | None = None):
         "base_url": base_url,
         "env_persisted": persisted
     }
-
-
-@router.post("/api/codex-launch")
-async def codex_launch(request: LaunchRequest):
-    cmd, target_cwd = _resolve_launch(request, "codex")
-    try:
-        _launch_terminal(cmd, target_cwd)
-        _remember_launch_dir(request.path)
-        return {"status": "success", "message": "Launched Codex!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/api/browse-folder")

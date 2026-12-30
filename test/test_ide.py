@@ -64,24 +64,6 @@ def test_ide_detection_fields():
 # 2. IDE Setup
 # ----------------------------------------
 
-def test_ide_setup_no_editors():
-    """IDE setup with empty editors list still configures Claude settings."""
-    response = client.post("/api/ide-setup", json={"editors": []})
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "success"
-    results = {r["target"] for r in data["results"]}
-    assert "claude_settings" in results
-
-
-def test_ide_setup_unknown_editor():
-    """IDE setup with non-existent editor is silently ignored."""
-    response = client.post("/api/ide-setup", json={"editors": ["nonexistent_ide"]})
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "success"
-
-
 def test_ide_setup_vscode_has_claude_extension():
     """VS Code definition should support Claude Code extension."""
     vscode_def = next(d for d in IDE_DEFINITIONS if d["id"] == "vscode")
@@ -98,56 +80,6 @@ def test_ide_setup_cursor_has_claude_extension():
     """Cursor definition should support Claude Code extension."""
     cursor_def = next(d for d in IDE_DEFINITIONS if d["id"] == "cursor")
     assert cursor_def["supports_claude_extension"] is True
-
-
-# ----------------------------------------
-# 3. IDE Launch
-# ----------------------------------------
-
-def test_ide_launch_missing_editor():
-    """Launch with unknown editor returns 404."""
-    response = client.post("/api/ide-launch", json={
-        "editor": "nonexistent_ide",
-        "path": None
-    })
-    assert response.status_code == 404
-
-
-@patch("proxy.server._detect_ides")
-@patch("proxy.server._launch_ide")
-def test_ide_launch_vscode(mock_launch, mock_detect):
-    """Launch VS Code calls _launch_ide with correct binary and cwd."""
-    mock_detect.return_value = {"vscode": {"binary": "/fake/code", "name": "VS Code"}}
-    response = client.post("/api/ide-launch", json={
-        "editor": "vscode",
-        "path": None
-    })
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "success"
-    mock_launch.assert_called_once()
-    args = mock_launch.call_args[0]
-    assert "code" in args[0]
-
-
-@patch("proxy.server._detect_ides")
-@patch("proxy.server._launch_ide")
-def test_ide_launch_with_path(mock_launch, mock_detect):
-    """Launch with explicit path passes it to launcher."""
-    mock_detect.return_value = {"vscode": {"binary": "/fake/code", "name": "VS Code"}}
-    test_path = "/tmp/test_project"
-    os.makedirs(test_path, exist_ok=True)
-
-    response = client.post("/api/ide-launch", json={
-        "editor": "vscode",
-        "path": test_path
-    })
-    assert response.status_code == 200
-    mock_launch.assert_called_once()
-    args = mock_launch.call_args[0]
-    assert test_path in args[1] or test_path == args[1]
-
-    os.rmdir(test_path)
 
 
 # ----------------------------------------
@@ -420,21 +352,25 @@ def test_ide_definitions_count():
 
 
 # ----------------------------------------
-# 10. IDE Setup - save to config.json adds ide_detected section
+# 10. IDE Setup - save to config.json adds unified detected.ides section
 # ----------------------------------------
 
 def test_ide_detect_saves_to_config():
-    """After detection, config.json should have ide_detected section."""
+    """After detection, config.json should have detected.ides and preserve existing keys."""
+    from proxy import server_helpers
+
+    config_path = server_helpers._get_config_path()
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump({"client_models": {"default_model": "openrouter/test", "selected": ["openrouter/test"]}}, f)
+
     response = client.get("/api/ide-detect-refresh")
     assert response.status_code == 200
 
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    config_path = os.path.join(base_dir, "config.json")
     assert os.path.exists(config_path)
-
-    with open(config_path) as f:
+    with open(config_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    assert "ide_detected" in data
-    assert isinstance(data["ide_detected"], dict)
-    assert "model_mappings" in data
+    assert "detected" in data
+    assert isinstance(data["detected"].get("ides"), dict)
+    assert "ide_detected" not in data
+    assert data["client_models"]["default_model"] == "openrouter/test"

@@ -20,11 +20,24 @@ class ModelMapper:
         self.load_mappings()
         
     def load_mappings(self):
+        self.mappings = {}
+        data = {}
         if os.path.exists(self.config_path):
             with open(self.config_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                self.mappings = data.get("model_mappings", {})
+            raw_mappings = data.get("model_mappings")
+            if isinstance(raw_mappings, dict):
+                self.mappings = dict(raw_mappings)
         self._consolidate_claude_routes()
+        # Derive family fallbacks (`claude`, `codex`) from canonical `client_models.default_model`
+        # so `config.json` does not need a redundant `model_mappings` block.
+        cm = data.get("client_models") if isinstance(data, dict) else None
+        if isinstance(cm, dict):
+            default_model = str(cm.get("default_model") or "").strip()
+            if default_model:
+                for family in (CLAUDE_FAMILY_KEY, "codex"):
+                    if family not in self.mappings:
+                        self.mappings[family] = default_model
 
     def _consolidate_claude_routes(self):
         """Collapse legacy per-tier keys (opus/sonnet/haiku) into one 'claude' key."""
@@ -43,17 +56,11 @@ class ModelMapper:
         self.save_mappings()
 
     def save_mappings(self):
-        data = {}
-        if os.path.exists(self.config_path):
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                try:
-                    data = json.load(f)
-                except json.JSONDecodeError:
-                    pass
-        
+        from config.store import read_config, write_config
+
+        data = read_config(self.config_path)
         data["model_mappings"] = self.mappings
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        write_config(data, self.config_path)
 
     def set_mapping(self, source_model: str, target: str):
         self.mappings[source_model] = target

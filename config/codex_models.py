@@ -17,6 +17,7 @@ import copy
 import json
 import os
 import re
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 CATALOG_FILENAME = "key-router-models.json"
@@ -39,7 +40,7 @@ FALLBACK_MODEL_TEMPLATE: Dict[str, Any] = {
         {"effort": "medium", "description": "Balances speed and reasoning depth"},
         {"effort": "high", "description": "Greater reasoning depth for complex problems"},
     ],
-    "shell_type": "shell_command",
+    "shell_type": "unified_exec",
     "visibility": "list",
     "supported_in_api": True,
     "priority": 0,
@@ -55,14 +56,17 @@ FALLBACK_MODEL_TEMPLATE: Dict[str, Any] = {
     "default_verbosity": "low",
     "apply_patch_tool_type": "freeform",
     "web_search_tool_type": "text_and_image",
+    "supports_search_tool": False,
+    "supports_parallel_tool_calls": True,
+    "prefer_websockets": False,
     "truncation_policy": {"mode": "tokens", "limit": 10000},
     "input_modalities": ["text", "image"],
     "supports_image_detail_original": True,
     "context_window": 272000,
     "max_context_window": 872000,
     "experimental_supported_tools": [],
-    "tool_mode": "code_mode_only",
-    "use_responses_lite": True,
+    "tool_mode": None,
+    "use_responses_lite": False,
     "default_reasoning_summary": "none",
     "multi_agent_version": "v2",
 }
@@ -155,24 +159,34 @@ def build_model_catalog(
     model_slug: Optional[str] = None,
     context_window: int = 0,
     cache_path: Optional[str] = None,
+    exposed_models: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     mappings = dict(mappings or {})
     template = load_base_model_template(cache_path)
-    primary_slug, primary_target = _primary_mapping(model_slug, mappings)
-
     routes: List[tuple[str, str]] = []
-    seen_targets = set()
-    if primary_target:
-        routes.append((primary_slug, primary_target))
-        seen_targets.add(primary_target)
+    if exposed_models:
+        seen_targets = set()
+        for raw_target in exposed_models:
+            target = str(raw_target or "").strip()
+            if not target or target in seen_targets:
+                continue
+            routes.append((target, target))
+            seen_targets.add(target)
+        primary_slug = routes[0][0] if routes else ""
+    else:
+        primary_slug, primary_target = _primary_mapping(model_slug, mappings)
+        seen_targets = set()
+        if primary_target:
+            routes.append((primary_slug, primary_target))
+            seen_targets.add(primary_target)
 
-    for key, target in mappings.items():
-        if not target or key == "claude" or key == primary_slug:
-            continue
-        if target in seen_targets:
-            continue
-        routes.append((key, target))
-        seen_targets.add(target)
+        for key, target in mappings.items():
+            if not target or key == "claude" or key == primary_slug:
+                continue
+            if target in seen_targets:
+                continue
+            routes.append((key, target))
+            seen_targets.add(target)
 
     if not routes:
         routes.append(("codex", ""))
@@ -185,10 +199,14 @@ def build_model_catalog(
         model["slug"] = key
         if target:
             model["display_name"] = route_display_name(target)
-            model["description"] = f"key-router route '{key}' -> {target}"
+            model["description"] = (
+                f"key-router model '{key}'"
+                if exposed_models else
+                f"key-router route '{key}' -> {target}"
+            )
         else:
             model["display_name"] = "key-router (no route)"
-            model["description"] = "Add a codex route in key-router"
+            model["description"] = "Add a codex model in key-router"
         model["priority"] = index
         model["visibility"] = "list"
         model["supported_in_api"] = True
@@ -197,6 +215,14 @@ def build_model_catalog(
         model["additional_speed_tiers"] = []
         model["service_tiers"] = []
         model["default_service_tier"] = None
+        # Non-OpenAI models routed via key-router are not trained on OpenAI's
+        # proprietary `code_mode_only` V8 JS isolate (`custom exec` Lark grammar)
+        # or `use_responses_lite` / WebSocket transport. Force standard top-level
+        # JSON tools (`exec_command`, `write_stdin`, `view_image`, etc.) + HTTP SSE.
+        model["tool_mode"] = None
+        model["use_responses_lite"] = False
+        model["prefer_websockets"] = False
+        model["supports_search_tool"] = False
         if context_window and int(context_window) > 0:
             limit = int(context_window)
             model["context_window"] = limit
@@ -217,9 +243,17 @@ def write_model_catalog(path: str, catalog: Dict[str, Any]) -> bool:
                 return False
     except OSError:
         pass
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".catalog-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return True

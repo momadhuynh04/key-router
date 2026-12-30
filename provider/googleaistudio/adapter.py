@@ -1,15 +1,21 @@
+from collections import OrderedDict
 import json
 import uuid
-import httpx
-from typing import AsyncIterator, Dict, Any, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
-from provider.base import BaseProvider
+import httpx
+
+from config.logging import log_warn
+from config.secrets import get_builtin_base_url, get_builtin_key
 from models.anthropic import AnthropicRequest, AnthropicResponse, AnthropicUsage
 from models.events import SSEEvent
+from provider.base import BaseProvider, is_anthropic_server_tool
 from proxy.image_utils import anthropic_block_to_gemini_part
 from proxy.token_estimate import estimate_gemini_tokens
-from config.secrets import get_builtin_key, get_builtin_base_url
-from config.logging import log_warn
+
+NO_TOOL_RESULT = "[no result: the tool call did not complete]"
+_MAX_SIG_CACHE = 2048
+_GEMINI_ALLOWED_FORMATS = {"enum", "date-time"}
 
 
 def _strip_toolu(tid: str) -> str:
@@ -24,21 +30,27 @@ def _is_valid_b64(s: str) -> bool:
     return isinstance(s, str) and len(s.strip()) > 10
 
 
-_THOUGHT_SIG_CACHE: dict[str, str] = {}
+_THOUGHT_SIG_CACHE: "OrderedDict[str, str]" = OrderedDict()
 
 
 def _cache_sig(tool_id: str, sig: str) -> None:
     if not tool_id or not sig:
         return
-    _THOUGHT_SIG_CACHE[tool_id] = sig
-    _THOUGHT_SIG_CACHE[_strip_toolu(tool_id)] = sig
-    _THOUGHT_SIG_CACHE[_ensure_toolu(tool_id)] = sig
+    for key in (tool_id, _strip_toolu(tool_id), _ensure_toolu(tool_id)):
+        _THOUGHT_SIG_CACHE[key] = sig
+        _THOUGHT_SIG_CACHE.move_to_end(key)
+    while len(_THOUGHT_SIG_CACHE) > _MAX_SIG_CACHE:
+        _THOUGHT_SIG_CACHE.popitem(last=False)
 
 
 def _lookup_sig(tool_id: str) -> str:
     if not tool_id:
         return ""
-    return _THOUGHT_SIG_CACHE.get(tool_id) or _THOUGHT_SIG_CACHE.get(_strip_toolu(tool_id)) or _THOUGHT_SIG_CACHE.get(_ensure_toolu(tool_id)) or ""
+    for key in (tool_id, _strip_toolu(tool_id), _ensure_toolu(tool_id)):
+        if key in _THOUGHT_SIG_CACHE:
+            _THOUGHT_SIG_CACHE.move_to_end(key)
+            return _THOUGHT_SIG_CACHE[key]
+    return ""
 
 
 _DROP_FIELDS = {
@@ -46,34 +58,200 @@ _DROP_FIELDS = {
     "const", "anyOf", "oneOf", "allOf", "not", "if", "then", "else",
     "contains", "unevaluatedProperties", "unevaluatedItems", "dependentRequired",
     "dependentSchemas", "patternProperties", "exclusiveMinimum", "exclusiveMaximum",
-    "$schema", "$id", "$defs", "definitions", "contentEncoding", "contentMediaType",
-    "encrypted",
+    "$schema", "$id", "$defs", "$ref", "definitions", "contentEncoding", "contentMediaType",
+    "encrypted", "pattern", "default", "examples", "title", "uniqueItems",
+    "minLength", "maxLength", "minProperties", "maxProperties", "strict",
+    "defer_loading",
 }
 
 
-def _sanitize_schema_for_gemini(obj: Any) -> Any:
+def _extract_union_branch(branches: Any) -> tuple[Optional[Dict[str, Any]], bool]:
+    """Pick the first non-null branch from JSON Schema `anyOf`/`oneOf`."""
+    if not isinstance(branches, list):
+        return None, False
+    nullable = False
+    chosen: Optional[Dict[str, Any]] = None
+    for branch in branches:
+        if not isinstance(branch, dict):
+            continue
+        if branch.get("type") == "null":
+            nullable = True
+        elif chosen is None:
+            chosen = branch
+    return chosen, nullable
+
+
+def _sanitize_schema_for_gemini(obj: Any, *, is_property: bool = False) -> Any:
     if isinstance(obj, dict):
+        # Resolve simple nullable unions like {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        source = dict(obj)
+        inferred_nullable = False
+        for union_key in ("anyOf", "oneOf"):
+            if union_key in source and "type" not in source:
+                chosen, is_null = _extract_union_branch(source[union_key])
+                inferred_nullable = inferred_nullable or is_null
+                if chosen:
+                    merged_branch = dict(chosen)
+                    if "description" in source and "description" not in merged_branch:
+                        merged_branch["description"] = source["description"]
+                    source = merged_branch
+                    break
+
         cleaned: Dict[str, Any] = {}
-        for k, v in obj.items():
+        for k, v in source.items():
             if k in _DROP_FIELDS:
                 continue
-            cv = _sanitize_schema_for_gemini(v)
-            if k == "exclusiveMinimum" and isinstance(cv, bool):
+            if k == "type" and isinstance(v, list):
+                non_null = [t for t in v if isinstance(t, str) and t != "null"]
+                if "null" in v:
+                    cleaned["nullable"] = True
+                cleaned["type"] = non_null[0] if non_null else "string"
                 continue
-            if k == "exclusiveMaximum" and isinstance(cv, bool):
+            if k == "format":
+                if isinstance(v, str) and v in _GEMINI_ALLOWED_FORMATS:
+                    cleaned[k] = v
                 continue
-            cleaned[k] = cv
-        # Gemini: array must have `items`; bare {"type":"array"} is invalid (missing items.items)
-        if cleaned.get("type") == "array" and "items" not in cleaned:
-            cleaned["items"] = {"type": "string"}
-        # Also fix nested case: items: {"type":"array"} with no inner items
-        if cleaned.get("type") == "array" and isinstance(cleaned.get("items"), dict) and cleaned["items"].get("type") == "array" and "items" not in cleaned["items"]:
-            cleaned["items"]["items"] = {"type": "string"}
+            if k == "properties" and isinstance(v, dict):
+                cleaned[k] = {
+                    pk: _sanitize_schema_for_gemini(pv, is_property=True)
+                    for pk, pv in v.items()
+                }
+                continue
+            if k == "items" and isinstance(v, dict):
+                cleaned[k] = _sanitize_schema_for_gemini(v, is_property=True)
+                continue
+            cleaned[k] = _sanitize_schema_for_gemini(v)
+
+        if inferred_nullable:
+            cleaned["nullable"] = True
+
+        # Ensure `required` only references properties that exist
+        if isinstance(cleaned.get("required"), list) and isinstance(cleaned.get("properties"), dict):
+            props = cleaned["properties"]
+            valid_req = [r for r in cleaned["required"] if isinstance(r, str) and r in props]
+            if valid_req:
+                cleaned["required"] = valid_req
+            else:
+                cleaned.pop("required", None)
+
+        # Gemini: array must have `items` with a valid type
+        if cleaned.get("type") == "array":
+            items = cleaned.get("items")
+            if not isinstance(items, dict) or not items.get("type"):
+                cleaned["items"] = {"type": "string"}
+            elif items.get("type") == "array" and "items" not in items:
+                items["items"] = {"type": "string"}
+
+        # Gemini rejects empty `{}` property/item schemas
+        if is_property and not cleaned.get("type") and not cleaned.get("properties"):
+            cleaned["type"] = "string"
+        if cleaned.get("type") == "object" and "properties" not in cleaned:
+            cleaned["properties"] = {}
+
         return cleaned
-    elif isinstance(obj, list):
+    if isinstance(obj, list):
         return [_sanitize_schema_for_gemini(x) for x in obj]
-    else:
-        return obj
+    return obj
+
+
+def _document_block_to_gemini_part(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    stype = source.get("type")
+    if stype == "base64":
+        media = source.get("media_type") or "application/pdf"
+        data = source.get("data") or ""
+        if data:
+            return {"inlineData": {"mimeType": media, "data": data}}
+    elif stype == "text":
+        data = source.get("data") or ""
+        if data:
+            return {"text": str(data)}
+    return None
+
+
+def _repair_gemini_turns(contents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge adjacent same-role turns while keeping `functionCall` → `functionResponse`
+    strictly paired and contiguous as required by Gemini.
+    """
+    # Step 1: merge consecutive model turns, consecutive functionResponse turns,
+    # and consecutive plain-user turns (never merging plain user text into a
+    # functionResponse turn).
+    merged: List[Dict[str, Any]] = []
+    for turn in contents:
+        role = turn.get("role")
+        parts = list(turn.get("parts") or [])
+        if not parts:
+            continue
+        is_fn_resp = any("functionResponse" in p for p in parts)
+        if merged and merged[-1]["role"] == role:
+            prev_is_fn_resp = any("functionResponse" in p for p in merged[-1]["parts"])
+            if role == "model" or (is_fn_resp and prev_is_fn_resp) or (not is_fn_resp and not prev_is_fn_resp):
+                merged[-1]["parts"].extend(parts)
+                continue
+        merged.append({"role": role, "parts": parts})
+
+    # Step 2: ensure every `model` turn with `functionCall` parts is immediately
+    # followed by a `user` turn containing matching `functionResponse` parts.
+    repaired: List[Dict[str, Any]] = []
+    i = 0
+    total = len(merged)
+    while i < total:
+        turn = merged[i]
+        i += 1
+        role = turn["role"]
+        parts = turn["parts"]
+        # Drop leading/orphan functionResponse turns with no preceding functionCall
+        if role == "user" and any("functionResponse" in p for p in parts):
+            continue
+        repaired.append(turn)
+        if role != "model":
+            continue
+        fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+        if not fn_calls:
+            continue
+
+        expected_names = [str(fc.get("name") or "unknown") for fc in fn_calls]
+        if i < total and merged[i]["role"] == "user" and any("functionResponse" in p for p in merged[i]["parts"]):
+            resp_turn = merged[i]
+            i += 1
+            fn_resps = [p for p in resp_turn["parts"] if "functionResponse" in p]
+            # Pad missing functionResponses if interrupted mid-parallel-call
+            if len(fn_resps) < len(expected_names):
+                present_names = [p["functionResponse"].get("name") for p in fn_resps]
+                remaining = list(expected_names)
+                for pn in present_names:
+                    if pn in remaining:
+                        remaining.remove(pn)
+                for missing_name in remaining:
+                    fn_resps.append({
+                        "functionResponse": {
+                            "name": missing_name,
+                            "response": {"content": NO_TOOL_RESULT},
+                        }
+                    })
+            repaired.append({"role": "user", "parts": fn_resps})
+        else:
+            # Interrupted tool call with no tool_result at all
+            repaired.append({
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": {"content": NO_TOOL_RESULT},
+                        }
+                    }
+                    for name in expected_names
+                ],
+            })
+
+    if not repaired:
+        repaired = [{"role": "user", "parts": [{"text": "Hello"}]}]
+    if repaired[0]["role"] == "model":
+        repaired.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
+    return repaired
 
 
 class GoogleAIStudioProvider(BaseProvider):
@@ -90,7 +268,12 @@ class GoogleAIStudioProvider(BaseProvider):
 
     def _url(self, action: str) -> str:
         model = getattr(self, "_effective_model", self.target_model)
+        if model.startswith("models/"):
+            model = model[len("models/"):]
         return f"{self.base_url}/models/{model}:{action}"
+
+    def _is_gemini_3(self) -> bool:
+        return "gemini-3" in self.target_model.lower()
 
     @staticmethod
     def _map_finish_reason(gemini_reason: str | None, has_tool: bool) -> str | None:
@@ -119,37 +302,47 @@ class GoogleAIStudioProvider(BaseProvider):
 
             if isinstance(content, str):
                 gem_role = "model" if role == "assistant" else "user"
-                contents.append({"role": gem_role, "parts": [{"text": content}]})
+                if content:
+                    contents.append({"role": gem_role, "parts": [{"text": content}]})
+                continue
+
+            if not isinstance(content, list):
                 continue
 
             text_parts: List[str] = []
-            image_parts: List[Dict[str, Any]] = []
-            tool_calls: List[Dict[str, Any]] = []
+            media_parts: List[Dict[str, Any]] = []
             tool_results: List[Dict[str, Any]] = []
 
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text" and block.get("text"):
                     text_parts.append(block["text"])
                 elif btype == "image":
                     part = anthropic_block_to_gemini_part(block)
                     if part:
-                        image_parts.append(part)
+                        media_parts.append(part)
+                elif btype == "document":
+                    part = _document_block_to_gemini_part(block)
+                    if part:
+                        media_parts.append(part)
                 elif btype == "tool_use":
-                    tid = block.get("id", "")
+                    tid = str(block.get("id") or "")
                     if tid:
-                        tool_id_to_name[tid] = block.get("name", "")
-                    tool_calls.append(block)
+                        tool_id_to_name[tid] = str(block.get("name") or "")
                 elif btype == "tool_result":
                     tool_results.append(block)
 
             if role == "assistant":
                 parts: List[Dict[str, Any]] = []
                 for block in content:
+                    if not isinstance(block, dict):
+                        continue
                     btype = block.get("type")
                     if btype == "text" and block.get("text"):
                         part: Dict[str, Any] = {"text": block["text"]}
-                        sig = block.get("thought_signature") or block.get("thoughtSignature") or _lookup_sig(block.get("id", "")) or ""
+                        sig = block.get("thought_signature") or block.get("thoughtSignature") or ""
                         if sig and _is_valid_b64(sig):
                             part["thoughtSignature"] = sig
                         parts.append(part)
@@ -157,99 +350,131 @@ class GoogleAIStudioProvider(BaseProvider):
                         args = block.get("input", {})
                         if not isinstance(args, dict):
                             args = {}
-                        fc: Dict[str, Any] = {"name": block.get("name", ""), "args": args}
-                        sig2 = block.get("thought_signature") or block.get("thoughtSignature") or _lookup_sig(block.get("id", "")) or ""
+                        fc: Dict[str, Any] = {"name": str(block.get("name") or ""), "args": args}
+                        sig2 = (
+                            block.get("thought_signature")
+                            or block.get("thoughtSignature")
+                            or _lookup_sig(str(block.get("id") or ""))
+                            or ""
+                        )
                         if sig2 and _is_valid_b64(sig2):
                             parts.append({"functionCall": fc, "thoughtSignature": sig2})
+                        elif self._is_gemini_3():
+                            parts.append({"functionCall": fc, "thoughtSignature": "skip_thought_signature_validator"})
                         else:
                             parts.append({"functionCall": fc})
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             elif role == "user":
+                # Emit ALL functionResponse parts together in ONE user turn FIRST
+                # (immediately following the assistant's functionCall turn), then any
+                # trailing user text / <system-reminder> / tool_result images after!
+                fn_response_parts: List[Dict[str, Any]] = []
+                tool_media_parts: List[Dict[str, Any]] = []
+                for tr in tool_results:
+                    tid = str(tr.get("tool_use_id") or "")
+                    name = tool_id_to_name.get(tid, "")
+                    if not name:
+                        stripped = _strip_toolu(tid)
+                        for k, v in tool_id_to_name.items():
+                            if _strip_toolu(k) == stripped:
+                                name = v
+                                break
+                    if not name:
+                        name = "unknown"
+                    raw = tr.get("content", "")
+                    if isinstance(raw, list):
+                        raw_texts: List[str] = []
+                        for item in raw:
+                            if not isinstance(item, dict):
+                                continue
+                            itype = item.get("type")
+                            if itype == "text" and isinstance(item.get("text"), str):
+                                raw_texts.append(item["text"])
+                            elif itype == "image":
+                                img_part = anthropic_block_to_gemini_part(item)
+                                if img_part:
+                                    tool_media_parts.append(img_part)
+                            elif itype == "document":
+                                doc_part = _document_block_to_gemini_part(item)
+                                if doc_part:
+                                    tool_media_parts.append(doc_part)
+                        raw = "\n".join(raw_texts)
+                    elif raw is None:
+                        raw = ""
+                    elif not isinstance(raw, str):
+                        raw = json.dumps(raw, ensure_ascii=False)
+                    if tr.get("is_error") and not raw.startswith("[error]"):
+                        raw = f"[error] {raw}" if raw else "[error]"
+                    fn_response_parts.append({
+                        "functionResponse": {
+                            "name": name,
+                            "response": {"content": raw},
+                        }
+                    })
+                if fn_response_parts:
+                    contents.append({"role": "user", "parts": fn_response_parts})
+
                 user_parts: List[Dict[str, Any]] = []
                 if text_parts:
                     user_parts.append({"text": "\n".join(text_parts)})
-                user_parts.extend(image_parts)
+                user_parts.extend(media_parts)
+                if tool_media_parts:
+                    if not text_parts:
+                        user_parts.append({"text": "[images returned by tool call]"})
+                    user_parts.extend(tool_media_parts)
                 if user_parts:
                     contents.append({"role": "user", "parts": user_parts})
-                for tr in tool_results:
-                    tid = tr.get("tool_use_id", "")
-                    name = tool_id_to_name.get(tid, "") or tool_id_to_name.get(_strip_toolu(tid), "") or "unknown"
-                    if tid in tool_id_to_name:
-                        name = tool_id_to_name[tid]
-                    elif _strip_toolu(tid) in { _strip_toolu(k) for k in tool_id_to_name }:
-                        for k, v in tool_id_to_name.items():
-                            if _strip_toolu(k) == _strip_toolu(tid):
-                                name = v
-                                break
-                    raw = tr.get("content", "")
-                    if isinstance(raw, list):
-                        raw = "\n".join(c.get("text", "") for c in raw if isinstance(c, dict))
-                    if not isinstance(raw, str):
-                        raw = json.dumps(raw)
-                    contents.append({
-                        "role": "user",
-                        "parts": [{"functionResponse": {"name": name, "response": {"content": raw}}}],
-                    })
 
-        merged: List[Dict[str, Any]] = []
-        for c in contents:
-            has_fn_response = any("functionResponse" in p for p in c.get("parts", []))
-            prev_has_fn_response = bool(merged and any("functionResponse" in p for p in merged[-1].get("parts", [])))
-            # Don't merge user turns that contain functionResponse with plain text —
-            # Gemini expects functionResponse turn isolated and rejects mixed parts.
-            if merged and merged[-1]["role"] == c["role"] and not has_fn_response and not prev_has_fn_response:
-                merged[-1]["parts"].extend(c["parts"])
-            else:
-                merged.append(c)
-
-        if not merged:
-            merged = [{"role": "user", "parts": [{"text": "Hello"}]}]
-
-        # Gemini alternation: must start with user
-        if merged and merged[0]["role"] == "model":
-            merged.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
-
+        merged = _repair_gemini_turns(contents)
         effective_model = self.target_model
-
         body: Dict[str, Any] = {"contents": merged}
         self._effective_model = effective_model
 
         if req.system:
             sys_text = req.system
             if isinstance(sys_text, list):
-                sys_text = "\n".join(m.get("text", "") for m in sys_text if isinstance(m, dict) and m.get("text"))
+                sys_text = "\n".join(
+                    m.get("text", "") for m in sys_text if isinstance(m, dict) and isinstance(m.get("text"), str) and m.get("text")
+                )
             if isinstance(sys_text, str) and sys_text.strip():
                 body["systemInstruction"] = {"parts": [{"text": sys_text.strip()}]}
 
         if req.tools:
             decls = []
             for t in req.tools:
+                if not isinstance(t, dict) or is_anthropic_server_tool(t):
+                    continue
+                if not t.get("name"):
+                    continue
                 raw = t.get("input_schema") or {"type": "object", "properties": {}}
                 params = _sanitize_schema_for_gemini(raw)
-                # If sanitizing stripped a union (anyOf/oneOf) down to {}, Gemini rejects empty.
-                # Fall back to a minimal generic schema instead of invalid {}.
-                if not params or (params == {} or (isinstance(params, dict) and not params.get("type") and not params.get("properties"))):
+                if not isinstance(params, dict) or (not params.get("type") and not params.get("properties")):
                     params = {"type": "object", "properties": {}}
-                # Gemini also requires `type` at top level
-                if isinstance(params, dict) and "type" not in params:
-                    params["type"] = "object"
+                params.setdefault("type", "object")
+                if params.get("type") == "object":
+                    params.setdefault("properties", {})
                 decls.append({
-                    "name": t.get("name", ""),
-                    "description": t.get("description", ""),
+                    "name": str(t.get("name", "")),
+                    "description": str(t.get("description") or ""),
                     "parameters": params,
                 })
-            body["tools"] = [{"functionDeclarations": decls}]
+            if decls:
+                body["tools"] = [{"functionDeclarations": decls}]
 
-            tc = req.tool_choice
-            if isinstance(tc, dict):
-                t = tc.get("type")
-                if t == "any":
-                    body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
-                elif t == "auto":
-                    body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
-                elif t == "tool" and tc.get("name"):
-                    body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [tc["name"]]}}
+                tc = req.tool_choice
+                if isinstance(tc, dict):
+                    t = tc.get("type")
+                    if t == "none":
+                        body["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+                    elif t == "any":
+                        body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+                    elif t == "auto":
+                        body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                    elif t == "tool" and tc.get("name"):
+                        body["toolConfig"] = {
+                            "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [tc["name"]]}
+                        }
 
         gen: Dict[str, Any] = {}
         if req.temperature is not None:
@@ -260,14 +485,28 @@ class GoogleAIStudioProvider(BaseProvider):
             gen["topK"] = req.top_k
         if req.stop_sequences:
             gen["stopSequences"] = req.stop_sequences
-        if req.model_fields_set and "max_tokens" in req.model_fields_set and req.max_tokens is not None:
+        retry_max = getattr(req, "_retry_max_tokens", None)
+        if isinstance(retry_max, int) and retry_max > 0:
+            gen["maxOutputTokens"] = retry_max
+        elif req.model_fields_set and "max_tokens" in req.model_fields_set and req.max_tokens is not None:
             gen["maxOutputTokens"] = req.max_tokens
+
         effort = getattr(req, "reasoning_effort", None)
-        if effort and effort in ("low", "medium", "high", "xhigh"):
-            budget = {"low": 1024, "medium": 2048, "high": 8192, "xhigh": 16384}.get(effort, 1024)
-            # Gemini rejects thinkingBudget:0 — map "low" to minimal valid budget
-            if budget > 0:
-                gen["thinkingConfig"] = {"thinkingBudget": budget}
+        budget: Optional[int] = None
+        if effort and effort in ("low", "medium", "high", "xhigh", "max"):
+            budget = {"low": 1024, "medium": 2048, "high": 8192, "xhigh": 16384, "max": 24576}.get(effort, 1024)
+        elif req.thinking is not None and req.thinking.type != "disabled":
+            if req.thinking.type == "enabled" and req.thinking.budget_tokens:
+                budget = max(1024, int(req.thinking.budget_tokens))
+            elif req.thinking.type == "adaptive":
+                out_cfg = getattr(req, "output_config", None)
+                cfg_eff = str((out_cfg or {}).get("effort") or "").lower() if isinstance(out_cfg, dict) else ""
+                budget = {"low": 1024, "medium": 2048, "high": 8192, "xhigh": 16384, "max": 24576}.get(cfg_eff, 8192)
+        if budget and budget > 0 and ("2.5" in self.target_model or "gemini-3" in self.target_model.lower() or "thinking" in self.target_model.lower()):
+            gen["thinkingConfig"] = {"thinkingBudget": budget, "includeThoughts": True}
+        elif effort and effort in ("low", "medium", "high", "xhigh"):
+            gen["thinkingConfig"] = {"thinkingBudget": budget or 1024}
+
         if gen:
             body["generationConfig"] = gen
 
@@ -290,31 +529,33 @@ class GoogleAIStudioProvider(BaseProvider):
 
         blocks: List[Dict[str, Any]] = []
         for part in parts:
+            if not isinstance(part, dict):
+                continue
             if "text" in part and part["text"]:
-                sig_t = part.get("thoughtSignature") or part.get("thought_signature") or ""
-                block: Dict[str, Any] = {"type": "text", "text": part["text"]}
-                if sig_t:
-                    block["thought_signature"] = sig_t
-                blocks.append(block)
+                if part.get("thought") is True:
+                    blocks.append({"type": "thinking", "thinking": part["text"]})
+                else:
+                    blocks.append({"type": "text", "text": part["text"]})
             elif "functionCall" in part:
-                fc = part["functionCall"]
+                fc = part["functionCall"] or {}
                 raw_id = fc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-                sig = fc.get("thoughtSignature") or fc.get("thought_signature") or part.get("thoughtSignature") or part.get("thought_signature") or ""
-                raw_sig = fc.get("thought_signature") or part.get("thoughtSignature") or sig
-                block2: Dict[str, Any] = {
+                sig = (
+                    fc.get("thoughtSignature")
+                    or fc.get("thought_signature")
+                    or part.get("thoughtSignature")
+                    or part.get("thought_signature")
+                    or ""
+                )
+                tid = _ensure_toolu(str(raw_id))
+                if sig:
+                    _cache_sig(str(raw_id), sig)
+                    _cache_sig(tid, sig)
+                blocks.append({
                     "type": "tool_use",
-                    "id": _ensure_toolu(raw_id),
-                    "name": fc.get("name", ""),
+                    "id": tid,
+                    "name": str(fc.get("name") or ""),
                     "input": fc.get("args") if isinstance(fc.get("args"), dict) else {},
-                }
-                if raw_sig:
-                    sig_to_store = raw_sig
-                    block2["thought_signature"] = sig_to_store
-                    _cache_sig(raw_id, sig_to_store)
-                    _cache_sig(block2["id"], sig_to_store)
-                blocks.append(block2)
-            elif "inlineData" in part:
-                pass
+                })
 
         if not blocks:
             blocks.append({"type": "text", "text": ""})
@@ -328,8 +569,8 @@ class GoogleAIStudioProvider(BaseProvider):
 
         usage = data.get("usageMetadata") or {}
         anth_usage = AnthropicUsage(
-            input_tokens=usage.get("promptTokenCount", 0),
-            output_tokens=usage.get("candidatesTokenCount", 0),
+            input_tokens=usage.get("promptTokenCount", 0) or 0,
+            output_tokens=usage.get("candidatesTokenCount", 0) or 0,
             cache_read_input_tokens=usage.get("cachedContentTokenCount", 0) or 0,
             reasoning_tokens=usage.get("thoughtsTokenCount", 0) or 0,
         )
@@ -344,7 +585,9 @@ class GoogleAIStudioProvider(BaseProvider):
 
     async def generate(self, request_body: Dict[str, Any]) -> AnthropicResponse:
         if not self.api_key:
-            raise ValueError("Missing GOOGLE_API_KEY for googleaistudio provider — set it in .env")
+            self.api_key = get_builtin_key("google")
+        if not self.api_key:
+            raise ValueError("Missing Google API key for googleaistudio provider — add it in Settings")
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
             resp = await client.post(
                 self._url("generateContent"),
@@ -354,14 +597,6 @@ class GoogleAIStudioProvider(BaseProvider):
             if resp.status_code != 200:
                 body_txt = resp.text[:3000]
                 log_warn(f"[❌] Gemini generateContent {resp.status_code}: {body_txt}")
-                # also dump request shape for debugging
-                import pathlib
-                dbg = pathlib.Path("/tmp/key-router-gemini-last-request.json")
-                try:
-                    dbg.write_text(json.dumps(request_body, ensure_ascii=False, indent=2))
-                    log_warn(f"[❌] Request dumped to {dbg} (tools={len(request_body.get('tools',[]))} contents={len(request_body.get('contents',[]))})")
-                except Exception:
-                    pass
             resp.raise_for_status()
             return await self.translate_response(resp.json())
 
@@ -373,7 +608,7 @@ class GoogleAIStudioProvider(BaseProvider):
                 "content": [], "model": self.target_model,
                 "stop_reason": None, "stop_sequence": None,
                 "usage": {"input_tokens": estimated_input_tokens, "output_tokens": 0},
-            }
+            },
         })
 
     async def stream(self, request_body: Dict[str, Any]) -> AsyncIterator[SSEEvent]:
@@ -384,15 +619,14 @@ class GoogleAIStudioProvider(BaseProvider):
 
         msg_id = f"msg_{uuid.uuid4().hex}"
         estimated_input_tokens = estimate_gemini_tokens(request_body)
-        text_open = False
-        tool_blocks: Dict[int, Dict[str, Any]] = {}
-        block_index = 0
-        pending_text = ""
+        next_block_index = 0
+        text_index: Optional[int] = None
+        thinking_index: Optional[int] = None
+        tool_block_indices: List[int] = []
         upstream_finish: Optional[str] = None
         upstream_usage: Dict[str, Any] = {}
         upstream_error: Optional[str] = None
         seen_data = False
-        all_tool_calls: List[Dict[str, Any]] = []
         started = False
 
         url = self._url("streamGenerateContent") + "?alt=sse"
@@ -400,34 +634,38 @@ class GoogleAIStudioProvider(BaseProvider):
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
             async with client.stream("POST", url, headers=self._get_headers(), json=request_body) as response:
                 if response.status_code != 200:
-                    err_body = (await response.aread()).decode()[:3000]
+                    raw_err = await response.aread()
+                    err_body = raw_err.decode("utf-8", errors="replace")[:3000]
                     log_warn(f"[❌] Gemini streamGenerateContent {response.status_code}: {err_body}")
-                    import pathlib
-                    dbg = pathlib.Path("/tmp/key-router-gemini-last-request.json")
-                    try:
-                        dbg.write_text(json.dumps(request_body, ensure_ascii=False, indent=2))
-                        log_warn(f"[❌] Stream request dumped to {dbg}")
-                    except Exception:
-                        pass
                     response.raise_for_status()
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line or not line.startswith("data:"):
                         continue
-                    data_str = line[6:]
-                    if data_str.strip() == "[DONE]":
+                    data_str = line[5:].lstrip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
                         break
                     try:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
 
-                    if isinstance(chunk, dict) and chunk.get("error"):
+                    if chunk.get("error"):
                         error = chunk["error"]
                         if isinstance(error, dict):
                             upstream_error = str(error.get("message") or error)
                         else:
                             upstream_error = str(error)
                         log_warn(f"[⚠️] Gemini sent an error inside the SSE stream: {upstream_error[:300]}")
+                        break
+
+                    feedback = chunk.get("promptFeedback") or {}
+                    if isinstance(feedback, dict) and feedback.get("blockReason"):
+                        upstream_error = f"Gemini blocked prompt: {feedback['blockReason']}"
+                        log_warn(f"[⚠️] {upstream_error}")
                         break
 
                     candidates = chunk.get("candidates") or []
@@ -447,79 +685,119 @@ class GoogleAIStudioProvider(BaseProvider):
                     content = cand.get("content") or {}
                     parts = content.get("parts") or []
                     for part in parts:
+                        if not isinstance(part, dict):
+                            continue
                         if "text" in part and part["text"]:
                             if not started:
                                 yield self._message_start_event(msg_id, estimated_input_tokens)
                                 started = True
                             text = part["text"]
-                            if not text_open:
-                                yield SSEEvent(event="content_block_start", data={
-                                    "type": "content_block_start", "index": block_index,
-                                    "content_block": {"type": "text", "text": ""},
+                            if part.get("thought") is True:
+                                if text_index is not None:
+                                    yield SSEEvent(event="content_block_stop", data={
+                                        "type": "content_block_stop", "index": text_index,
+                                    })
+                                    text_index = None
+                                if thinking_index is None:
+                                    thinking_index = next_block_index
+                                    next_block_index += 1
+                                    yield SSEEvent(event="content_block_start", data={
+                                        "type": "content_block_start", "index": thinking_index,
+                                        "content_block": {"type": "thinking", "thinking": ""},
+                                    })
+                                yield SSEEvent(event="content_block_delta", data={
+                                    "type": "content_block_delta", "index": thinking_index,
+                                    "delta": {"type": "thinking_delta", "thinking": text},
                                 })
-                                text_open = True
-                            pending_text += text
-                            yield SSEEvent(event="content_block_delta", data={
-                                "type": "content_block_delta", "index": block_index,
-                                "delta": {"type": "text_delta", "text": text},
-                            })
+                            else:
+                                if thinking_index is not None:
+                                    yield SSEEvent(event="content_block_stop", data={
+                                        "type": "content_block_stop", "index": thinking_index,
+                                    })
+                                    thinking_index = None
+                                if text_index is None:
+                                    text_index = next_block_index
+                                    next_block_index += 1
+                                    yield SSEEvent(event="content_block_start", data={
+                                        "type": "content_block_start", "index": text_index,
+                                        "content_block": {"type": "text", "text": ""},
+                                    })
+                                yield SSEEvent(event="content_block_delta", data={
+                                    "type": "content_block_delta", "index": text_index,
+                                    "delta": {"type": "text_delta", "text": text},
+                                })
                         elif "functionCall" in part:
                             if not started:
                                 yield self._message_start_event(msg_id, estimated_input_tokens)
                                 started = True
-                            if text_open:
+                            if text_index is not None:
                                 yield SSEEvent(event="content_block_stop", data={
-                                    "type": "content_block_stop", "index": block_index,
+                                    "type": "content_block_stop", "index": text_index,
                                 })
-                                text_open = False
-                                block_index += 1
-                            fc = part["functionCall"]
-                            name = fc.get("name", "")
+                                text_index = None
+                            if thinking_index is not None:
+                                yield SSEEvent(event="content_block_stop", data={
+                                    "type": "content_block_stop", "index": thinking_index,
+                                })
+                                thinking_index = None
+                            fc = part["functionCall"] or {}
+                            name = str(fc.get("name") or "")
                             raw_id = fc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-                            tid = _ensure_toolu(raw_id)
-                            sig_stream = fc.get("thought_signature") or fc.get("thoughtSignature") or part.get("thoughtSignature") or part.get("thought_signature") or ""
+                            tid = _ensure_toolu(str(raw_id))
+                            sig_stream = (
+                                fc.get("thought_signature")
+                                or fc.get("thoughtSignature")
+                                or part.get("thoughtSignature")
+                                or part.get("thought_signature")
+                                or ""
+                            )
                             if sig_stream:
-                                _cache_sig(raw_id, sig_stream)
+                                _cache_sig(str(raw_id), sig_stream)
                                 _cache_sig(tid, sig_stream)
-                            idx = len(all_tool_calls)
-                            all_tool_calls.append({"id": tid, "name": name, "args": fc.get("args", {}), "thought_signature": sig_stream})
-                            tool_blocks[idx] = {"id": tid, "name": name, "thought_signature": sig_stream}
+                            tb_index = next_block_index
+                            next_block_index += 1
+                            tool_block_indices.append(tb_index)
                             yield SSEEvent(event="content_block_start", data={
-                                "type": "content_block_start", "index": block_index + idx,
-                                "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}, "thought_signature": sig_stream},
+                                "type": "content_block_start", "index": tb_index,
+                                "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}},
                             })
                             args_obj = fc.get("args", {})
                             if isinstance(args_obj, dict) and args_obj:
-                                args_json = json.dumps(args_obj)
+                                args_json = json.dumps(args_obj, ensure_ascii=False)
                                 yield SSEEvent(event="content_block_delta", data={
-                                    "type": "content_block_delta", "index": block_index + idx,
+                                    "type": "content_block_delta", "index": tb_index,
                                     "delta": {"type": "input_json_delta", "partial_json": args_json},
                                 })
+                            yield SSEEvent(event="content_block_stop", data={
+                                "type": "content_block_stop", "index": tb_index,
+                            })
 
                     if chunk.get("usageMetadata"):
                         upstream_usage = chunk["usageMetadata"]
 
         if upstream_error:
             raise RuntimeError(f"Upstream error: {upstream_error}")
+        if not seen_data and upstream_finish is None:
+            raise RuntimeError("Upstream closed the Gemini stream without sending any data")
 
         if not started:
             yield self._message_start_event(msg_id, estimated_input_tokens)
             started = True
 
-        if text_open:
+        if text_index is not None:
             yield SSEEvent(event="content_block_stop", data={
-                "type": "content_block_stop", "index": block_index,
+                "type": "content_block_stop", "index": text_index,
             })
-        for idx in list(tool_blocks.keys()):
+        if thinking_index is not None:
             yield SSEEvent(event="content_block_stop", data={
-                "type": "content_block_stop", "index": block_index + idx,
+                "type": "content_block_stop", "index": thinking_index,
             })
 
         if not seen_data or upstream_finish is None:
             upstream_finish = "MAX_TOKENS"
             log_warn(f"[⚠️] Gemini stream no finishReason — treating as truncated for retry model={self.target_model}")
 
-        has_tool = bool(tool_blocks)
+        has_tool = bool(tool_block_indices)
         mapped = self._map_finish_reason(upstream_finish, has_tool)
         if not mapped:
             mapped = "tool_use" if has_tool else "end_turn"

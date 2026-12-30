@@ -46,7 +46,7 @@ export default function SearchableDropdown({ options, value, onChange, placehold
         </svg>
       </div>
       {isOpen && (
-        <div className="absolute z-50 w-full mt-2 bg-surface-800 rounded-xl border border-border shadow-lg max-h-60 overflow-y-auto">
+        <div className="absolute z-50 w-full mt-2 bg-surface-800 border border-border shadow-lg max-h-60 overflow-y-auto">
           {filteredOptions.length === 0 ? (
             <div className="px-3 py-3 text-text-muted text-sm italic text-center">No matches found</div>
           ) : (
@@ -58,7 +58,7 @@ export default function SearchableDropdown({ options, value, onChange, placehold
                   setSearch(opt);
                   setIsOpen(false);
                 }}
-                className={`px-3 py-2 cursor-pointer text-sm transition-colors hover:bg-white/[0.06] ${value === opt ? 'bg-brand/15 text-brand' : 'text-text-secondary'}`}
+                className={`px-3 py-2 cursor-pointer text-sm transition-colors hover:bg-surface-800/60 ${value === opt ? 'bg-brand/15 text-brand' : 'text-text-secondary'}`}
               >
                 {opt}
               </div>

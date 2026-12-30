@@ -23,11 +23,10 @@ from bridge import config as bridge_config
 from bridge import registry as bridge_registry
 from bridge import runner as bridge_runner
 from bridge import sse as bridge_sse
-from proxy import websearch, image_context
+from proxy import image_context
 from config import image_limits
 
 SCENARIO_ID = "quick-check"
-SCENARIO_WEB_SEARCH = "web-search"
 SCENARIO_IMAGE_PRUNING = "image-pruning"
 OUTPUT_DIR = ".key-router-testlab"
 HTML_NAME = "key-router-test.html"
@@ -40,8 +39,7 @@ MAX_TIMEOUT_SEC = 1800
 MAX_KEEP_RUNS = 20
 
 CLI_IDS = ("claude", "codex")
-SCENARIO_IDS = (SCENARIO_ID, SCENARIO_WEB_SEARCH, SCENARIO_IMAGE_PRUNING)
-URL_RE = re.compile(r"https?://[^\s)\]\"'<>]+")
+SCENARIO_IDS = (SCENARIO_ID, SCENARIO_IMAGE_PRUNING)
 LIMITS_RE = re.compile(
     r"IMAGE_LIMITS\s+enabled=(?P<enabled>\w+)\s+max=(?P<max>\d+)\s+keep_recent=(?P<keep_recent>\d+)",
     re.IGNORECASE,
@@ -59,15 +57,6 @@ def scenario_catalog() -> List[Dict[str, Any]]:
                 "OS and machine info",
                 "Installed languages",
                 "Markdown review",
-                f"≤ {SHELL_LIMIT} shell commands",
-            ],
-        },
-        {
-            "id": SCENARIO_WEB_SEARCH,
-            "label": "Web search check",
-            "checks": [
-                "Web search results",
-                "Sources in report",
                 f"≤ {SHELL_LIMIT} shell commands",
             ],
         },
@@ -163,8 +152,6 @@ def detect_languages() -> List[str]:
 
 
 def build_prompt(run_id: str, has_image: bool, scenario: str = SCENARIO_ID) -> str:
-    if scenario == SCENARIO_WEB_SEARCH:
-        return build_web_search_prompt(run_id)
     if scenario == SCENARIO_IMAGE_PRUNING:
         return build_image_pruning_prompt(run_id)
     image_note = (
@@ -186,25 +173,6 @@ Tasks:
 5. Review the HTML file you just created and summarize the OS/language findings, then write `{MD_NAME}` inside the output directory. The review must mention `{HTML_NAME}`.
 
 Be concise and finish quickly.
-"""
-
-
-def build_web_search_prompt(run_id: str) -> str:
-    return f"""You are running a web search self-check. Use at most {SHELL_LIMIT} shell commands.
-Do not ask questions and do not install anything.
-
-Output directory (already created): {OUTPUT_DIR}/{run_id}
-
-Tasks:
-1. Call the `{websearch.SEARCH_TOOL_NAME}` tool twice with two different keyword queries about current information
-   (for example "latest stable Python release" and "top story on Hacker News").
-2. In your final reply, list the top 3 results for each query with title and URL, and say which
-   query you used.
-3. Write `{MD_NAME}` inside the output directory containing both queries, the results with their
-   URLs, and one sentence about whether the search worked.
-
-Only report results the tool actually returned. If web search is unavailable, say so explicitly
-and do not invent titles or URLs. Be concise and finish quickly.
 """
 
 
@@ -392,14 +360,12 @@ def _feed_codex(run: TestRun, event: Dict[str, Any], state: _CodexState) -> None
         )
         run.steps.append({"kind": "file", "label": "file change", "detail": paths})
         return
-    if item_type in ("mcp_tool_call", "web_search", "todo_list", "error") and event_type == "item.completed":
+    if item_type in ("mcp_tool_call", "todo_list", "error") and event_type == "item.completed":
         detail = item.get("tool") or item.get("query") or item.get("message") or ""
         run.steps.append({"kind": item_type, "label": item_type, "detail": _clip(detail, 300)})
 
 
 def _build_checks(run: TestRun) -> List[Dict[str, Any]]:
-    if run.scenario == SCENARIO_WEB_SEARCH:
-        return _web_search_checks(run)
     if run.scenario == SCENARIO_IMAGE_PRUNING:
         return _image_pruning_checks(run)
 
@@ -473,41 +439,6 @@ def _budget_and_permission_checks(run: TestRun) -> List[Dict[str, Any]]:
             checks.append(_check("permissions", "Permissions", "warn", f"Blocked: {names}"))
         else:
             checks.append(_check("permissions", "Permissions", "pass", "No permission denials"))
-    return checks
-
-
-def _web_search_checks(run: TestRun) -> List[Dict[str, Any]]:
-    """The proxy performs the search, so the client only sees the final answer —
-    judge the run by the sources it cites."""
-    checks: List[Dict[str, Any]] = []
-    report = _read_text(Path(run.run_dir) / MD_NAME)
-    answer = f"{run.final_text}\n{report}"
-    urls = {url.rstrip(".,);") for url in URL_RE.findall(answer)}
-
-    if not websearch.configured():
-        checks.append(_check(
-            "web_search", "Web search results", "skip",
-            "Built-in web search is not available",
-        ))
-    elif "not configured" in answer.lower():
-        checks.append(_check(
-            "web_search", "Web search results", "fail",
-            "The proxy reported web search as unconfigured",
-        ))
-    elif len(urls) >= 2:
-        checks.append(_check("web_search", "Web search results", "pass", f"{len(urls)} URL(s) cited"))
-    else:
-        checks.append(_check(
-            "web_search", "Web search results", "fail",
-            "Fewer than 2 URLs in the answer — the search likely did not run",
-        ))
-
-    if report and URL_RE.search(report):
-        checks.append(_check("sources", "Sources in report", "pass", f"{MD_NAME} cites at least one URL"))
-    else:
-        checks.append(_check("sources", "Sources in report", "fail", f"{MD_NAME} missing or cites no URL"))
-
-    checks.extend(_budget_and_permission_checks(run))
     return checks
 
 

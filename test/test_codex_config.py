@@ -43,6 +43,25 @@ def test_dump_toml_scalars_and_tables():
     assert provider == {"name": "key-router", "base_url": DEFAULT_BASE_URL, "wire_api": "chat"}
 
 
+def test_dump_toml_quotes_special_table_and_scalar_keys():
+    data = {
+        "plugins": {
+            "browser@openai-bundled": {"enabled": True},
+            "my.plugin": {"enabled": False},
+        },
+        "mcp_servers": {
+            "node_repl": {"env": {"A.B": "value"}},
+        },
+    }
+    dumped = _dump_toml(data)
+    assert '[plugins."browser@openai-bundled"]' in dumped
+    assert '[plugins."my.plugin"]' in dumped
+    parsed = tomllib.loads(dumped)
+    assert parsed["plugins"]["browser@openai-bundled"] == {"enabled": True}
+    assert parsed["plugins"]["my.plugin"] == {"enabled": False}
+    assert parsed["mcp_servers"]["node_repl"]["env"]["A.B"] == "value"
+
+
 # ----------------------------------------
 # 2. setup_codex_config behavior
 # ----------------------------------------

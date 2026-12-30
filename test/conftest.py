@@ -47,3 +47,7 @@ def isolate_runtime_settings(tmp_path, monkeypatch):
         "config.notifications.play",
         lambda sound=None, force=False: True,
     )
+    ui_config = tmp_path / "ui-config.json"
+    ui_config.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("proxy.server_helpers._get_config_path", lambda: str(ui_config))
+    monkeypatch.setattr("config.recent_dirs._get_config_path", lambda: str(ui_config))

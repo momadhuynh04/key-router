@@ -9,10 +9,13 @@ persist it into the user session (environment.d / launchctl / setx) so the
 Codex extension works even in IDEs that were not launched by key-router.
 """
 
+import datetime
 import json
 import os
 import platform
+import re
 import subprocess
+import tempfile
 import tomllib
 from typing import Any, Dict, List, Optional
 
@@ -36,6 +39,19 @@ PROVIDER_DEFAULTS = {
     "wire_api": "responses",
 }
 
+LEGACY_MODEL_ALIASES = {"claude", "codex", "opus", "sonnet", "haiku", "fable"}
+
+
+def _should_replace_model(
+    current: str,
+    force_default: bool = False,
+    exposed: Optional[List[str]] = None,
+) -> bool:
+    model = str(current or "").strip()
+    if force_default or not model or model.lower() in LEGACY_MODEL_ALIASES:
+        return True
+    return bool(exposed and "/" in model and model not in exposed)
+
 # Backwards-compat aliases
 FREECLAUDE_PROVIDER_ID = KEY_ROUTER_PROVIDER_ID
 FREECLAUDE_API_KEY_ENV = API_KEY_ENV
@@ -52,31 +68,61 @@ def _format_toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
     if isinstance(value, str):
         # TOML basic strings share JSON escaping for our use cases
         return json.dumps(value)
+    if isinstance(value, dict):
+        inner = ", ".join(
+            f"{_format_toml_key(k)} = {_format_toml_value(v)}"
+            for k, v in value.items()
+        )
+        return "{ " + inner + " }" if inner else "{}"
     if isinstance(value, list):
         return "[" + ", ".join(_format_toml_value(v) for v in value) + "]"
     raise TypeError(f"Unsupported TOML value type: {type(value)!r}")
 
 
+_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _format_toml_key(key: Any) -> str:
+    text = str(key)
+    if _BARE_TOML_KEY_RE.match(text):
+        return text
+    return json.dumps(text)
+
+
+def _is_array_of_tables(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(v, dict) for v in value)
+
+
 def _dump_toml(data: Dict[str, Any], prefix: str = "") -> str:
-    """Minimal TOML serializer: scalar keys first, then nested tables."""
+    """TOML serializer: scalar keys first, then nested tables and arrays of tables."""
     lines = []
     for key, value in data.items():
-        if not isinstance(value, dict):
-            lines.append(f"{key} = {_format_toml_value(value)}")
+        if not isinstance(value, dict) and not _is_array_of_tables(value):
+            lines.append(f"{_format_toml_key(key)} = {_format_toml_value(value)}")
 
     for key, value in data.items():
-        if not isinstance(value, dict):
-            continue
-        full_name = f"{prefix}.{key}" if prefix else key
-        if lines:
-            lines.append("")
-        lines.append(f"[{full_name}]")
-        table_body = _dump_toml(value, full_name)
-        if table_body:
-            lines.append(table_body)
+        encoded_key = _format_toml_key(key)
+        full_name = f"{prefix}.{encoded_key}" if prefix else encoded_key
+        if isinstance(value, dict):
+            if lines:
+                lines.append("")
+            lines.append(f"[{full_name}]")
+            table_body = _dump_toml(value, full_name)
+            if table_body:
+                lines.append(table_body)
+        elif _is_array_of_tables(value):
+            for entry in value:
+                if lines:
+                    lines.append("")
+                lines.append(f"[[{full_name}]]")
+                entry_body = _dump_toml(entry, full_name)
+                if entry_body:
+                    lines.append(entry_body)
 
     return "\n".join(lines)
 
@@ -98,12 +144,21 @@ def _migrate_legacy_provider(data: Dict[str, Any]) -> bool:
 
 
 def _write_toml(path: str, data: Dict[str, Any]) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
     content = _dump_toml(data)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content + "\n" if content else "")
+    text = content + "\n" if content else ""
+    fd, tmp_path = tempfile.mkstemp(prefix=".codex-toml-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _current_mappings() -> Dict[str, str]:
@@ -113,6 +168,15 @@ def _current_mappings() -> Dict[str, str]:
         return dict(model_mapper.get_all())
     except Exception:
         return {}
+
+
+def _current_client_config() -> Dict[str, Any]:
+    try:
+        from config.client_models import get_client_config
+
+        return get_client_config("codex")
+    except Exception:
+        return {"default_model": "", "selected": []}
 
 
 def _runtime_context_window() -> int:
@@ -129,6 +193,7 @@ def _sync_catalog_file(
     model_slug: Optional[str],
     context_window: Optional[int],
     mappings: Optional[Dict[str, str]] = None,
+    exposed_models: Optional[List[str]] = None,
 ) -> bool:
     window = (
         _runtime_context_window()
@@ -140,27 +205,76 @@ def _sync_catalog_file(
         model_slug=model_slug,
         context_window=window,
         cache_path=get_codex_cache_path(config_path),
+        exposed_models=exposed_models,
     )
     return write_model_catalog(get_codex_catalog_path(config_path), catalog)
+
+
+def _read_toml_strict(path: str) -> Dict[str, Any]:
+    if not os.path.exists(path):
+        return {}
+    with open(path, "rb") as f:
+        try:
+            return tomllib.load(f)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(
+                f"Cannot parse existing Codex config at {path}: {exc}. "
+                "Refusing to overwrite it."
+            ) from exc
+
+
+def _is_key_router_model_slug(model: str, selected: List[str]) -> bool:
+    slug = str(model or "").strip()
+    if not slug:
+        return False
+    if slug in set(selected):
+        return True
+    if "/" not in slug:
+        return False
+    prefix = slug.split("/", 1)[0]
+    if prefix in {"openrouter", "deepseekplatform", "googleaistudio", "commandcode"}:
+        return True
+    try:
+        from config.custom_providers import load_custom_providers
+
+        return prefix in load_custom_providers()
+    except Exception:
+        return False
 
 
 def sync_codex_model_catalog(
     config_path: Optional[str] = None,
     mappings: Optional[Dict[str, str]] = None,
     context_window: Optional[int] = None,
+    force_default: bool = False,
+    exposed_models: Optional[List[str]] = None,
 ) -> bool:
     """Refresh the generated model catalog and point config.toml at it."""
     path = config_path or get_codex_config_path()
-    data = _read_toml(path)
-    changed = _sync_catalog_file(
-        path, data.get("model"), context_window, mappings
+    data = _read_toml_strict(path)
+    config_changed = False
+    if exposed_models is None:
+        conf = _current_client_config()
+        exposed_models = conf.get("selected") or None
+        default_model = conf.get("default_model") or ""
+    else:
+        default_model = exposed_models[0] if exposed_models else ""
+    if exposed_models:
+        current = str(data.get("model") or "").strip()
+        if default_model and _should_replace_model(current, force_default, exposed_models):
+            if data.get("model") != default_model:
+                data["model"] = default_model
+                config_changed = True
+    catalog_changed = _sync_catalog_file(
+        path, data.get("model"), context_window, mappings, exposed_models
     )
     catalog_path = get_codex_catalog_path(path)
     if data.get("model_catalog_json") != catalog_path:
         data["model_catalog_json"] = catalog_path
+        config_changed = True
+    if config_changed:
         _write_toml(path, data)
-        changed = True
-    return changed
+    return config_changed or catalog_changed
 
 
 def setup_codex_config(
@@ -180,15 +294,7 @@ def setup_codex_config(
     Returns True if a managed file was written/updated, False when already up to date.
     """
     path = config_path or get_codex_config_path()
-
-    data: Dict[str, Any] = {}
-    file_exists = os.path.exists(path)
-    if file_exists:
-        with open(path, "rb") as f:
-            try:
-                data = tomllib.load(f)
-            except tomllib.TOMLDecodeError:
-                data = {}
+    data = _read_toml_strict(path)
 
     changed = _migrate_legacy_provider(data)
 
@@ -209,13 +315,28 @@ def setup_codex_config(
 
     providers[KEY_ROUTER_PROVIDER_ID] = managed
 
-    if context_window and int(context_window) > 0:
-        if data.get("model_context_window") != int(context_window):
-            data["model_context_window"] = int(context_window)
+    resolved_window = (
+        _runtime_context_window()
+        if context_window is None
+        else int(context_window or 0)
+    )
+    if resolved_window > 0:
+        if data.get("model_context_window") != resolved_window:
+            data["model_context_window"] = resolved_window
             changed = True
 
+    client_conf = _current_client_config()
+    exposed = client_conf.get("selected") or None
+    default_model = client_conf.get("default_model") or ""
+    if exposed:
+        current_model = str(data.get("model") or "").strip()
+        if default_model and _should_replace_model(current_model, exposed=exposed):
+            if data.get("model") != default_model:
+                data["model"] = default_model
+                changed = True
+
     catalog_changed = _sync_catalog_file(
-        path, data.get("model"), context_window
+        path, data.get("model"), resolved_window, exposed_models=exposed
     )
     catalog_path = get_codex_catalog_path(path)
     if data.get("model_catalog_json") != catalog_path:
@@ -235,7 +356,7 @@ def sync_codex_context_window(
 ) -> bool:
     """Update only `model_context_window` in an existing Codex config."""
     path = config_path or get_codex_config_path()
-    data = _read_toml(path)
+    data = _read_toml_strict(path)
     changed = False
     if context_window is not None and int(context_window) > 0:
         if data.get("model_context_window") != int(context_window):
@@ -248,10 +369,12 @@ def sync_codex_context_window(
         _write_toml(path, data)
     if data.get("model_catalog_json") == get_codex_catalog_path(path):
         if context_window is not None or clear:
+            client_conf = _current_client_config()
             _sync_catalog_file(
                 path,
                 data.get("model"),
                 context_window if context_window is not None else 0,
+                exposed_models=client_conf.get("selected") or None,
             )
     return changed
 
@@ -281,7 +404,7 @@ def uninstall_codex_config(config_path: Optional[str] = None) -> bool:
     Everything else in config.toml is preserved.
     """
     path = config_path or get_codex_config_path()
-    data = _read_toml(path)
+    data = _read_toml_strict(path)
     changed = False
     providers = data.get("model_providers")
     if isinstance(providers, dict) and KEY_ROUTER_PROVIDER_ID in providers:
@@ -291,6 +414,12 @@ def uninstall_codex_config(config_path: Optional[str] = None) -> bool:
         changed = True
     if data.get("model_provider") == KEY_ROUTER_PROVIDER_ID:
         data.pop("model_provider", None)
+        changed = True
+    client_conf = _current_client_config()
+    if _is_key_router_model_slug(
+        str(data.get("model") or ""), list(client_conf.get("selected") or [])
+    ):
+        data.pop("model", None)
         changed = True
     try:
         from config.runtime_settings import get_runtime

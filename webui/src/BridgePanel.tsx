@@ -47,7 +47,7 @@ function StepBadge({ n }: { n: number }) {
 
 function Snippet({ title, value }: { title: string; value: string }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-surface-850">
+    <div className="overflow-hidden border-y border-border">
       <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
         <span className="text-[10px] font-medium tracking-widest uppercase text-text-muted">{title}</span>
         <CopyButton value={value} label="Copy" />
@@ -251,7 +251,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
   return (
     <div className="space-y-6">
       {/* A — Bridge control */}
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
           <div className="flex items-center gap-3">
             <span className={`w-2.5 h-2.5 rounded-full ${running ? 'bg-success animate-pulse' : 'bg-text-muted'}`} />
@@ -277,9 +277,9 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
           yourself, this panel cannot see it — use the Start button here, or run it in a terminal and ignore this panel.
         </p>
 
-        {error && <div className="text-sm text-danger rounded-lg bg-danger/10 border border-danger/20 p-3 mb-4 whitespace-pre-wrap break-words">{error}</div>}
+        {error && <div className="text-sm text-danger border-l-2 border-danger pl-3 py-1 mb-4 whitespace-pre-wrap break-words">{error}</div>}
 
-        <div className="rounded-xl border border-border bg-surface-850 overflow-hidden">
+        <div className="border-b border-border">
           <div className="flex items-center justify-between px-4 py-2 border-b border-border">
             <span className="text-[11px] font-medium tracking-widest uppercase text-text-muted">bridge.log</span>
           </div>
@@ -288,7 +288,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
       </div>
 
       {/* B — Connect Open WebUI */}
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary mb-2">Connect Open WebUI</h2>
         <p className="text-sm text-text-secondary leading-relaxed max-w-2xl">
           Point Open WebUI at this bridge once, then pick an agent inside any chat.
@@ -366,7 +366,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
           <p className={hintCls + ' mb-2'}>
             A command must be the <b>first line</b> of the message. A heading, quote, list marker, or leading space before it turns the whole message into a normal prompt.
           </p>
-          <div className="rounded-xl border border-border bg-surface-850 divide-y divide-border">
+          <div className="border-y border-border divide-y divide-border">
             {CHAT_COMMANDS.map(row => (
               <div key={row.cmd} className="flex items-start justify-between gap-3 px-4 py-3">
                 <div className="min-w-0">
@@ -393,7 +393,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
           </p>
         </div>
 
-        <div className="mt-5 rounded-xl border border-border bg-surface-850 p-4">
+        <div className="mt-5 border-y border-border py-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="text-xs font-medium text-text-secondary">Open WebUI strips a leading “/”?</p>
@@ -406,7 +406,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
       </div>
 
       {/* C — Bridge settings */}
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary mb-2">Bridge settings</h2>
         <p className="text-sm text-text-secondary leading-relaxed max-w-2xl mb-6">
           Stored in <code className="font-mono text-xs bg-surface-850 border border-border px-1.5 py-0.5 rounded">agents.json</code> and
@@ -476,7 +476,7 @@ export default function BridgePanel({ settings, agentIds, onSettingsChanged, onS
             </div>
           </div>
 
-          <div className="rounded-xl border border-danger/20 bg-danger/5 p-4">
+          <div className="border-l-2 border-danger pl-4 py-1">
             <h3 className={groupCls + ' text-danger'}>Danger zone</h3>
             <label className="flex items-start gap-2 text-sm text-text-secondary cursor-pointer">
               <input type="checkbox" checked={draft.allow_bypass} onChange={e => setDraft(d => ({ ...d, allow_bypass: e.target.checked }))} className="rounded mt-0.5" />

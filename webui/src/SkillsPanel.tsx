@@ -53,10 +53,10 @@ type MarketplaceResponse = {
 const inputCls = "w-full h-9 rounded-lg bg-surface-850 border border-border px-3 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
 const labelCls = "block text-[11px] font-medium tracking-widest uppercase text-text-muted mb-1.5"
 const pillGroup = "inline-flex p-1 bg-surface-850 rounded-full border border-border gap-1"
-const errorCls = "text-sm text-danger rounded-lg bg-danger/10 border border-danger/20 p-3 whitespace-pre-wrap break-words"
+const errorCls = "text-sm text-danger border-l-2 border-danger pl-3 py-1 whitespace-pre-wrap break-words"
 
 function pillCls(active: boolean) {
-  return `px-4 py-1.5 rounded-full text-xs font-medium transition-colors ${active ? 'bg-white text-surface-950 shadow-sm' : 'text-text-muted hover:text-text-secondary'}`
+  return `px-4 py-1.5 rounded-full text-xs font-medium transition-colors ${active ? 'bg-brand text-white shadow-sm' : 'text-text-muted hover:text-text-secondary'}`
 }
 
 function fmtInstalls(value: number) {
@@ -310,7 +310,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
           </div>
         </div>
         {expanded === key && (
-          <pre className="mt-3 max-h-64 overflow-auto rounded-lg border border-border bg-surface-950 px-3 py-2 text-[11px] font-mono text-text-secondary whitespace-pre-wrap break-words">
+          <pre className="mt-3 max-h-64 overflow-auto border-y border-border py-2 text-[11px] font-mono text-text-secondary whitespace-pre-wrap break-words">
             {contents[key] ?? 'Loading…'}
           </pre>
         )}
@@ -319,7 +319,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
   }
 
   return (
-    <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+    <div className="border-b border-border pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button onClick={() => setCollapsed(v => !v)} className="flex items-center gap-2 text-[13px] font-semibold tracking-widest uppercase text-text-secondary">
           Skills
@@ -378,12 +378,12 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
 
           {error && <div className={`${errorCls} mt-4`}>{error}</div>}
           {!nodeOk && (
-            <div className="text-xs text-accent rounded-lg bg-accent-bg border border-accent-border p-3 mt-4">
+            <div className="text-xs text-accent border-l-2 border-accent-border pl-3 py-1 mt-4">
               Marketplace installs need Node &gt;= {data?.environment.node.required || '22.20'} (current: {data?.environment.node.version || 'not found'}). Browse still works; install is disabled.
             </div>
           )}
           {project && data && !projectValid && (
-            <div className="rounded-xl border border-accent-border bg-accent-bg p-4 mt-4 text-xs leading-relaxed text-text-secondary">
+            <div className="border-l-2 border-accent-border pl-4 py-1 mt-4 text-xs leading-relaxed text-text-secondary">
               <p className="text-sm font-semibold text-accent">Project scope is unavailable for this folder</p>
               <p className="mt-2">
                 Project skills are read from and installed into the selected folder
@@ -468,9 +468,9 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
                 className={inputCls}
               />
               {loading && !data ? (
-                <div className="rounded-xl border border-border bg-surface-850 py-10 text-center text-sm text-text-muted mt-3">Loading skills…</div>
+                <div className="border-y border-border py-10 text-center text-sm text-text-muted mt-3">Loading skills…</div>
               ) : visible.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border bg-surface-850 py-10 text-center text-sm text-text-muted mt-3">
+                <div className="border-y border-dashed border-border py-10 text-center text-sm text-text-muted mt-3">
                   No skills for {providerLabel(provider)} in this {scope}. Use Browse to install one.
                 </div>
               ) : (
@@ -478,7 +478,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
                   {installedGroup.length > 0 && (
                     <div>
                       <div className="text-[11px] font-medium tracking-widest uppercase text-text-muted mb-2">Installed</div>
-                      <div className="rounded-xl border border-border overflow-hidden divide-y divide-border bg-surface-850">
+                      <div className="border-y border-border divide-y divide-border">
                         {installedGroup.map(renderInstalledRow)}
                       </div>
                     </div>
@@ -486,7 +486,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
                   {bundledGroup.length > 0 && (
                     <div>
                       <div className="text-[11px] font-medium tracking-widest uppercase text-text-muted mb-2">Bundled / system</div>
-                      <div className="rounded-xl border border-border overflow-hidden divide-y divide-border bg-surface-850">
+                      <div className="border-y border-border divide-y divide-border">
                         {bundledGroup.map(renderInstalledRow)}
                       </div>
                     </div>
@@ -518,7 +518,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
                   {customOpen ? '− Hide install from repo/URL' : '+ Install from repo/URL'}
                 </button>
                 {customOpen && (
-                  <div className="rounded-xl border border-border bg-surface-850 p-4 mt-2">
+                  <div className="border-y border-border py-4 mt-2">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className={labelCls}>Source</label>
@@ -546,10 +546,10 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
               {marketBusy && <div className="text-xs text-text-muted animate-pulse">Searching skills.sh…</div>}
               {marketError && <div className={errorCls}>{marketError}</div>}
               {!marketBusy && query.trim().length >= 2 && market.length === 0 && !marketError && (
-                <div className="rounded-xl border border-dashed border-border bg-surface-850 py-8 text-center text-sm text-text-muted">No skills found.</div>
+                <div className="border-y border-dashed border-border py-8 text-center text-sm text-text-muted">No skills found.</div>
               )}
               {market.length > 0 && (
-                <div className="rounded-xl border border-border overflow-hidden divide-y divide-border bg-surface-850">
+                <div className="border-y border-border divide-y divide-border">
                   {market.map(item => (
                     <div key={item.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-surface-800/50 transition-colors">
                       <div className="min-w-0 flex-1">
@@ -659,19 +659,19 @@ function InstallDialog({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6" onClick={onClose}>
-      <div className="w-full max-w-lg rounded-2xl border border-border bg-surface-900 shadow-xl p-6" onClick={e => e.stopPropagation()}>
+      <div className="w-full max-w-lg border border-border bg-surface-900 shadow-2xl p-6" onClick={e => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-border mb-4">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-text-primary">Install skill</h3>
             <p className="text-xs text-text-muted mt-0.5 truncate">{skill}</p>
           </div>
-          <button onClick={onClose} className="w-8 h-8 rounded-full hover:bg-white/5 flex items-center justify-center text-text-muted">×</button>
+          <button onClick={onClose} className="w-8 h-8 rounded-full hover:bg-surface-800/60 flex items-center justify-center text-text-muted">×</button>
         </div>
 
         <div className="space-y-4">
           <div>
             <label className={labelCls}>Source</label>
-            <div className="text-xs font-mono text-text-secondary break-all rounded-lg bg-surface-850 border border-border px-3 py-2">{target.source}</div>
+            <div className="text-xs font-mono text-text-secondary break-all border-y border-border py-2">{target.source}</div>
           </div>
 
           <div>
@@ -707,7 +707,7 @@ function InstallDialog({
           {providers.length > 0 && (
             <div>
               <label className={labelCls}>Target paths</label>
-              <div className="rounded-lg bg-surface-850 border border-border px-3 py-2 space-y-1">
+              <div className="border-l-2 border-border pl-3 py-1 space-y-1">
                 {providers.map(p => (
                   <div key={p} className="text-[11px] font-mono text-text-muted break-all">{targetRoot(p)}/{skill || '<skill>'}</div>
                 ))}
@@ -715,13 +715,13 @@ function InstallDialog({
             </div>
           )}
 
-          <div className="text-xs text-accent rounded-lg bg-accent-bg border border-accent-border p-3">
+          <div className="text-xs text-accent border-l-2 border-accent-border pl-3 py-1">
             Skills are third-party instructions and scripts that run with the agent’s permissions.
             Only install sources you trust.
           </div>
 
           {!installSupported && (
-            <div className="text-xs text-danger rounded-lg bg-danger/10 border border-danger/20 p-3">
+            <div className="text-xs text-danger border-l-2 border-danger pl-3 py-1">
               Install is unavailable: Node &gt;= 22.20 and npx are required.
             </div>
           )}

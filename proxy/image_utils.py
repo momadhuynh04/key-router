@@ -22,7 +22,7 @@ def parse_data_url(url: Any) -> Optional[Tuple[str, str]]:
     if not isinstance(url, str) or not url.startswith("data:"):
         return None
     header, sep, data = url.partition(",")
-    if not sep or ";base64" not in header:
+    if not sep or ";base64" not in header.lower():
         return None
     media_type = header[len("data:"):].split(";", 1)[0] or DEFAULT_MEDIA_TYPE
     if not data:

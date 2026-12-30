@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { THEME_OPTIONS, applyTheme, getStoredTheme, type ThemeId } from './theme'
+
 
 type KeyRow = {
   scope: 'builtin' | 'custom'
@@ -50,26 +52,10 @@ type ImageLimits = {
 type SettingsData = {
   keys: KeyRow[]
   base_urls: BaseUrlRow[]
-  web_search: { provider: string }
   runtime: RuntimeSettings
   notifications: NotificationSettings
   image_limits: ImageLimits
-  integrations: {
-    claude_code: { configured: boolean }
-    codex: { configured: boolean }
-  }
   secrets_path: string
-}
-
-type WebSearchStatus = {
-  configured: boolean
-  ok: boolean
-  provider: string
-  backends: string[]
-  backend: string
-  latency_ms: number | null
-  results: number
-  error: string
 }
 
 const inputCls = "w-full h-9 rounded-lg bg-surface-900 border border-border px-3 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
@@ -115,34 +101,18 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [lastRpm, setLastRpm] = useState(40)
   const [rpmText, setRpmText] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
-  const [searchStatus, setSearchStatus] = useState<WebSearchStatus | null>(null)
-  const [searchProbing, setSearchProbing] = useState(false)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
+  const [theme, setTheme] = useState<ThemeId>(() => getStoredTheme())
 
   useEffect(() => {
     fetch('/api/settings').then(r => r.json()).then(setData).catch(() => setError('Could not load settings.'))
   }, [])
 
-  const probeSearch = async () => {
-    setSearchProbing(true)
-    try {
-      const response = await fetch('/api/settings/web-search/status')
-      setSearchStatus(await response.json())
-    } catch {
-      setSearchStatus({
-        configured: true, ok: false, provider: 'builtin', backends: [], backend: '',
-        latency_ms: null, results: 0,
-        error: 'Could not reach the proxy to run the check.',
-      })
-    } finally {
-      setSearchProbing(false)
-    }
+  const selectTheme = (id: ThemeId) => {
+    applyTheme(id)
+    setTheme(id)
   }
-
-  useEffect(() => {
-    if (data?.web_search.provider) probeSearch()
-  }, [data?.web_search.provider])
 
   const mutate = async (path: string, method: string, body: unknown, success: string) => {
     setBusy(`${method}:${path}`)
@@ -291,16 +261,6 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     if (ok) setImageDraft(null)
   }
 
-  const removeIntegration = async (target: 'claude-code' | 'codex', label: string) => {
-    if (!confirm(`Remove key-router from ${label}? It will use its own account again.`)) return
-    await mutate(
-      `/api/settings/integrations/${target}`,
-      'DELETE',
-      undefined,
-      `key-router removed from ${label}. Restart the client to apply.`,
-    )
-  }
-
   const setRpm = (value: number) => {
     if (value > 0) setLastRpm(value)
     patchRuntime({ rate_limit_rpm: value })
@@ -336,7 +296,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
 
   if (!data) {
     return (
-      <div className="rounded-2xl border border-border bg-surface-900 p-6 text-sm text-text-muted">
+      <div className="border-b border-border py-6 text-sm text-text-muted">
         {error || 'Loading settings…'}
       </div>
     )
@@ -350,7 +310,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     const draft = keyDrafts[draftKey] || ''
     const rowBusy = busy !== null
     return (
-      <div key={draftKey} className="grid gap-3 rounded-xl border border-border bg-surface-850 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_auto] lg:items-end">
+      <div key={draftKey} className="grid gap-3 border-y border-border py-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_auto] lg:items-end">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium text-text-primary">{key.label}</span>
@@ -381,7 +341,46 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Appearance</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Dashboard color theme. Saved in this browser and applied immediately.
+          </p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          {THEME_OPTIONS.map(option => {
+            const active = theme === option.id
+            return (
+              <button
+                key={option.id}
+                type="button"
+                onClick={() => selectTheme(option.id)}
+                aria-pressed={active}
+                className={`flex items-center justify-between gap-3 border-b-2 pb-3 pt-1 text-left transition-colors ${
+                  active ? 'border-brand' : 'border-border hover:border-text-muted'
+                }`}
+              >
+                <span className="min-w-0">
+                  <span className={`block text-sm font-medium ${active ? 'text-brand' : 'text-text-primary'}`}>{option.name}</span>
+                  <span className="mt-0.5 block text-xs leading-relaxed text-text-muted">{option.description}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  {option.swatches.map(color => (
+                    <span
+                      key={color}
+                      className="h-4 w-4 rounded-full border border-border"
+                      style={{ backgroundColor: color }}
+                    />
+                  ))}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="border-b border-border pb-6">
         <div className="mb-4">
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Provider API keys</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
@@ -394,7 +393,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Custom provider keys</h2>
@@ -405,7 +404,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           <button onClick={onOpenProviders} className="text-xs text-text-muted transition-colors hover:text-brand">Manage providers →</button>
         </div>
         {customKeys.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface-850 py-8 text-center text-sm text-text-muted">
+          <div className="border-y border-dashed border-border py-8 text-center text-sm text-text-muted">
             No custom providers yet. Add one on the Providers tab.
           </div>
         ) : (
@@ -415,7 +414,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         )}
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Base URLs</h2>
         <p className="mt-1.5 mb-4 max-w-2xl text-sm leading-relaxed text-text-secondary">
           Upstream API roots for the built-in providers. Leave a row untouched to keep the default/environment value.
@@ -426,7 +425,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
             const rowBusy = busy !== null
             const changed = draft.trim() !== row.value
             return (
-              <div key={row.id} className="rounded-xl border border-border bg-surface-850 px-4 py-3">
+              <div key={row.id} className="border-y border-border py-3">
                 <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_auto] lg:items-end">
                   <div className="min-w-0">
                     <label className={labelCls}>{row.label}</label>
@@ -451,7 +450,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="mb-4">
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Runtime</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
@@ -459,7 +458,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           </p>
         </div>
 
-        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+        <div className="space-y-4 border-y border-border py-3">
           <div>
             <label className={labelCls}>Stream mode</label>
             <div className="flex flex-wrap gap-2">
@@ -560,7 +559,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="mb-4">
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Notifications</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
@@ -568,7 +567,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
             Custom sounds live in <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">.key-router/notifications/</code>.
           </p>
         </div>
-        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+        <div className="space-y-4 border-y border-border py-3">
           <label className="flex cursor-pointer items-start justify-between gap-4">
             <span>
               <span className="text-sm text-text-primary">Sound notification when an agent finishes</span>
@@ -636,7 +635,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="mb-4">
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Image context</h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
@@ -646,7 +645,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
           </p>
         </div>
 
-        <div className="space-y-4 rounded-xl border border-border bg-surface-850 px-4 py-3">
+        <div className="space-y-4 border-y border-border py-3">
           <label className="flex cursor-pointer items-center gap-2 text-sm text-text-secondary">
             <input
               type="checkbox"
@@ -749,7 +748,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
               )
             })}
             <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
-              A route is the Model routing key (<code className="font-mono">claude</code>, <code className="font-mono">codex</code>, an exact model alias or a custom provider id). Leave a field empty to inherit the value above.
+              Route overrides use a key-router route key (<code className="font-mono">claude</code>, <code className="font-mono">codex</code>, a model alias or a custom provider id). Leave a field empty to inherit the value above.
             </p>
           </div>
 
@@ -769,113 +768,8 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
-        <div className="mb-4">
-          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Client integration</h2>
-          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
-            Remove the env/config entries key-router wrote, so Claude Code or Codex goes back to its own
-            account (e.g. a paid subscription) instead of the proxy.
-          </p>
-        </div>
-
-        <div className="space-y-2">
-          {([
-            { id: 'claude-code' as const, label: 'Claude Code', configured: data.integrations.claude_code.configured, detail: '~/.claude/settings.json' },
-            { id: 'codex' as const, label: 'Codex', configured: data.integrations.codex.configured, detail: '~/.codex/config.toml' },
-          ]).map(row => (
-            <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface-850 px-4 py-3">
-              <div className="min-w-0">
-                <p className="text-sm font-medium text-text-primary">{row.label}</p>
-                <p className="mt-0.5 text-[11px] text-text-muted">
-                  {row.configured ? `Routing through key-router · ${row.detail}` : `Not routed through key-router · ${row.detail}`}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
-                  row.configured
-                    ? 'border-brand/30 bg-brand/10 text-brand'
-                    : 'border-border bg-surface-900 text-text-muted'
-                }`}>
-                  <span className={`h-1.5 w-1.5 rounded-full ${row.configured ? 'bg-brand' : 'bg-text-muted'}`} />
-                  {row.configured ? 'Connected' : 'Removed'}
-                </span>
-                <button
-                  onClick={() => removeIntegration(row.id, row.label)}
-                  disabled={busy !== null || !row.configured}
-                  className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  Remove key-router
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
-        <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Web search</h2>
-            <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
-              Built-in web search — no API key and no extra container. The proxy queries Bing RSS with a Bing HTML fallback and exposes a{' '}
-              <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">web_search</code> tool.
-              Claude Code's own <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">WebSearch</code> side
-              query is answered directly from the same backend.
-            </p>
-          </div>
-          {(() => {
-            const status = searchStatus
-            const state = searchProbing
-              ? { dot: 'bg-accent animate-pulse', cls: 'border-border bg-surface-850 text-text-muted', label: 'Checking…' }
-              : status?.ok
-                ? { dot: 'bg-success', cls: 'border-success/30 bg-success/10 text-success', label: 'Online' }
-                : status
-                  ? { dot: 'bg-danger', cls: 'border-danger/30 bg-danger/10 text-danger', label: 'Offline' }
-                  : { dot: 'bg-text-muted', cls: 'border-border bg-surface-850 text-text-muted', label: 'Ready' }
-            return (
-              <div className="flex items-center gap-2">
-                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${state.cls}`}>
-                  <span className={`h-1.5 w-1.5 rounded-full ${state.dot}`} />
-                  {state.label}
-                </span>
-                <button
-                  onClick={probeSearch}
-                  disabled={searchProbing}
-                  className="h-7 rounded-full border border-border bg-surface-850 px-3 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:opacity-40"
-                >Test</button>
-              </div>
-            )
-          })()}
-        </div>
-
-        {searchStatus && !searchProbing && (
-          <div className={`mb-3 rounded-xl border px-4 py-2 text-xs leading-relaxed ${
-            searchStatus.ok
-              ? 'border-success/20 bg-success/5 text-text-secondary'
-              : 'border-danger/20 bg-danger/10 text-danger'
-          }`}>
-            {searchStatus.ok ? (
-              <>
-                Search answered in {searchStatus.latency_ms} ms with {searchStatus.results} result(s)
-                {searchStatus.backend && <span className="text-text-muted"> via {searchStatus.backend}</span>}.
-              </>
-            ) : (
-              <>{searchStatus.error || 'The search backends did not answer.'}</>
-            )}
-          </div>
-        )}
-
-        {(runtimeDraft ?? data.runtime).stream_mode === 'stream' && (
-          <div className="rounded-xl border border-warning/30 bg-warning/10 px-4 py-2 text-xs leading-relaxed text-warning">
-            Stream mode is on: Claude Code's <code className="font-mono">WebSearch</code> still works, but Codex's proxy-side{' '}
-            <code className="font-mono">web_search</code> tool needs <strong className="font-medium">Buffered + retry</strong> because it
-            re-calls the model after searching.
-          </div>
-        )}
-      </div>
-
-      {error && <div className="rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">{error}</div>}
-      {notice && <div className="rounded-lg border border-success/30 bg-success/10 p-3 text-sm text-success">{notice}</div>}
+      {error && <div className="border-l-2 border-danger pl-3 py-1 text-sm text-danger">{error}</div>}
+      {notice && <div className="border-l-2 border-success pl-3 py-1 text-sm text-success">{notice}</div>}
 
       <p className="text-xs leading-relaxed text-text-muted">
         <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono">{data.secrets_path}</code> is gitignored and written with owner-only permissions.

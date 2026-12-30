@@ -1,8 +1,15 @@
 import json
+import re
 import time
 import httpx
 from typing import AsyncIterator, Dict, Any
-from provider.base import BaseProvider, anthropic_wire_body
+from provider.base import (
+    BaseProvider,
+    anthropic_wire_body,
+    is_claude_model,
+    iter_anthropic_sse_lines,
+    parse_anthropic_response,
+)
 from provider.openai_base import OpenAIBaseProvider
 from config.secrets import get_builtin_key, get_builtin_base_url
 from models.anthropic import AnthropicRequest, AnthropicResponse
@@ -100,21 +107,24 @@ class OpenRouterAnthropicProvider(BaseProvider):
         super().__init__(target_model)
         self.base_url = get_builtin_base_url("openrouter").rstrip("/")
         self.api_key = get_builtin_key("openrouter")
+        self._anthropic_beta: str = ""
 
     def _get_headers(self) -> Dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "HTTP-Referer": "https://github.com/momadhuynh04/key-router",
             "X-Title": "key-router Proxy",
             "anthropic-version": "2023-06-01",
         }
+        if self._anthropic_beta and is_claude_model(self.target_model):
+            headers["anthropic-beta"] = self._anthropic_beta
+        return headers
 
     def _sanitize_tools(self, body: Dict[str, Any]):
         tools = body.get("tools")
         if not isinstance(tools, list):
             return
-        import re as _re
         def clean_schema(node):
             if isinstance(node, dict):
                 if "pattern" in node:
@@ -123,7 +133,7 @@ class OpenRouterAnthropicProvider(BaseProvider):
                         node.pop("pattern", None)
                     else:
                         try:
-                            _re.compile(pat)
+                            re.compile(pat)
                         except re.error:
                             node.pop("pattern", None)
                     # Cohere strict validator rejects many valid ECMA patterns; drop pattern for cohere targets
@@ -165,18 +175,25 @@ class OpenRouterAnthropicProvider(BaseProvider):
         if req_thinking is not None and req_thinking.type == "enabled" and req_thinking.budget_tokens:
             budget = max(_DEFAULT_REASONING_BUDGET, req_thinking.budget_tokens)
         body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-        needed = _MISSING_MAX_TOKENS_FLOOR if max_tokens is None else budget + _ANSWER_ROOM
+        # Anthropic/OpenRouter reject non-1 temperature / top_p / top_k when thinking is enabled.
+        body.pop("temperature", None)
+        body.pop("top_p", None)
+        body.pop("top_k", None)
+        needed = _MISSING_MAX_TOKENS_FLOOR if anthropic_request.max_tokens is None else budget + _ANSWER_ROOM
         if not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < needed:
             body["max_tokens"] = needed
 
     async def translate_request(self, anthropic_request: AnthropicRequest) -> Dict[str, Any]:
-        body = anthropic_wire_body(anthropic_request)
-        body.pop("extra_body", None)
+        self._anthropic_beta = str(getattr(anthropic_request, "_anthropic_beta", "") or "")
+        claude_target = is_claude_model(self.target_model)
+        body = anthropic_wire_body(
+            anthropic_request,
+            strip_beta_fields=not claude_target,
+            strip_server_tools=not claude_target,
+        )
         body["model"] = self.target_model
         self._sanitize_tools(body)
         if "dots" in self.target_model.lower():
-            body.pop("extra_body", None)
-            body.setdefault("chat_template_kwargs", {})["enable_thinking"] = body.get("thinking", {}).get("type") == "enabled" if isinstance(body.get("thinking"), dict) else False
             if anthropic_request.max_tokens and anthropic_request.max_tokens < 8192:
                 body["max_tokens"] = 16384
             elif not anthropic_request.max_tokens:
@@ -184,13 +201,12 @@ class OpenRouterAnthropicProvider(BaseProvider):
             if anthropic_request.tools and not anthropic_request.tool_choice:
                 body["tool_choice"] = {"type": "auto"}
         if "cohere" in self.target_model.lower() or "north" in self.target_model.lower():
-            body.pop("extra_body", None)
             body.pop("chat_template_kwargs", None)
         await self._ensure_mandatory_reasoning(body, anthropic_request)
         return body
 
     async def translate_response(self, provider_response: Dict[str, Any]) -> AnthropicResponse:
-        return AnthropicResponse(**provider_response)
+        return parse_anthropic_response(provider_response)
 
     async def generate(self, request_body: Dict[str, Any]) -> AnthropicResponse:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
@@ -214,15 +230,5 @@ class OpenRouterAnthropicProvider(BaseProvider):
                 if response.status_code != 200:
                     await response.aread()
                 response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
-                        continue
-                    data_str = line[6:]
-                    if data_str.strip() == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                        event_type = chunk.get("type", "ping")
-                        yield SSEEvent(event=event_type, data=chunk)
-                    except json.JSONDecodeError:
-                        continue
+                async for event in iter_anthropic_sse_lines(response):
+                    yield event

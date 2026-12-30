@@ -109,7 +109,7 @@ function ToolListEditor({ label, hint, values, onChange, tone = 'brand' }: {
   return (
     <div>
       <label className={labelCls}>{label}</label>
-      <div className="min-h-[42px] rounded-lg border border-border bg-surface-850 p-2">
+      <div className="min-h-[42px] border-y border-border py-2">
         {values.length === 0 ? (
           <p className="px-1 py-1 text-xs text-text-muted">No rules yet.</p>
         ) : (
@@ -181,13 +181,6 @@ const TOOLS = [
   { value: 'full', label: 'full — CLI default (all built-in tools)' },
 ]
 
-// Family keys route every model of an ingress through one route. They are not
-// valid `--model` values, so they are hidden from the agent model picker —
-// instead a Claude agent picks a real alias (opus/sonnet/haiku) that the
-// `claude` family route resolves in config/model_map.py.
-const FAMILY_MAPPING_KEYS = new Set(['claude', 'codex'])
-const CLAUDE_ALIASES = ['opus', 'sonnet', 'haiku']
-
 const inputCls = "w-full h-9 rounded-lg bg-surface-850 border border-border px-3 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
 const areaCls = "w-full rounded-lg bg-surface-850 border border-border px-3 py-2 text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand/30 focus:border-brand"
 const hintCls = "text-xs text-text-muted mt-1 leading-relaxed"
@@ -200,15 +193,11 @@ const emptyAgent: Agent = {
   max_budget_usd: null, allowed_tools: [], disallowed_tools: [],
 }
 
-function titleCase(value: string) {
-  return value.charAt(0).toUpperCase() + value.slice(1)
-}
-
-export default function AgentModal({ agent, existingIds, allowedRoots, modelMappings, onClose, onSaved }: {
+export default function AgentModal({ agent, existingIds, allowedRoots, availableModels, onClose, onSaved }: {
   agent: Agent | null
   existingIds: string[]
   allowedRoots: string[]
-  modelMappings: Record<string, string>
+  availableModels: Record<string, string[]>
   onClose: () => void
   onSaved: () => void
 }) {
@@ -244,12 +233,9 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
   const restrictedConflict = form.restricted && form.permission === 'bypass'
   const canSubmit = idValid && !idTaken && form.workdir.trim().length > 0 && !restrictedConflict && !submitting
 
-  const tierKeys = Object.keys(modelMappings).filter(k => !FAMILY_MAPPING_KEYS.has(k))
-  const claudeAliases = modelMappings.claude
-    ? CLAUDE_ALIASES.filter(alias => !tierKeys.includes(alias))
-    : []
-  const modelOptions = [...tierKeys, ...claudeAliases]
-  const modelIsOption = modelOptions.includes(form.model)
+  const directModels = Object.entries(availableModels).flatMap(([provider, ids]) =>
+    (ids || []).map(id => `${provider}/${id}`)
+  )
 
   const checkPath = async (path: string) => {
     if (!path.trim()) { setPathCheck(null); return }
@@ -304,7 +290,7 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm sm:p-6" onClick={onClose}>
       <div
-        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-surface-900 shadow-xl"
+        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden border border-border bg-surface-900 shadow-2xl"
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
@@ -316,7 +302,7 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-white/5"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-surface-800/60"
           >
             ×
           </button>
@@ -356,25 +342,19 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className={labelCls}>Model</label>
-                {modelOptions.length > 0 ? (
-                  <select value={modelIsOption ? form.model : ''} onChange={e => set('model', e.target.value)} className={inputCls}>
-                    {!modelIsOption && (
-                      <option value="">{form.model ? `${form.model} (not in routing)` : 'Select a model…'}</option>
-                    )}
-                    {tierKeys.map(key => (
-                      <option key={key} value={key}>{titleCase(key)} ({modelMappings[key]})</option>
-                    ))}
-                    {claudeAliases.map(alias => (
-                      <option key={alias} value={alias}>{titleCase(alias)} (Claude route)</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input value={form.model} onChange={e => set('model', e.target.value)} placeholder="opus" className={inputCls} />
-                )}
+                <input
+                  value={form.model}
+                  onChange={e => set('model', e.target.value)}
+                  placeholder="provider/model or alias"
+                  list="agent-model-options"
+                  className={inputCls}
+                />
+                <datalist id="agent-model-options">
+                  {directModels.map(model => <option key={model} value={model} />)}
+                </datalist>
                 <p className={hintCls}>
-                  {modelOptions.length > 0
-                    ? 'From Model routing — the alias resolves through key-router.'
-                    : 'No routes yet. Add one in Model routing first.'}
+                  Direct provider/model (for example <code className="font-mono">commandcode/deepseek/deepseek-v4.1-flash</code>)
+                  or a legacy alias such as <code className="font-mono">opus</code>.
                 </p>
               </div>
               <div>
@@ -440,7 +420,7 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
 
             <div className="mt-4 space-y-4">
               {PERMISSION_DETAILS[form.permission] && (
-                <div className="rounded-lg border border-border bg-surface-850 px-3 py-2.5">
+                <div className="border-l-2 border-border pl-3 py-1.5">
                   <p className="text-xs leading-relaxed text-text-secondary">
                     <span className="font-medium text-success">Allowed</span> · {PERMISSION_DETAILS[form.permission].allows}
                   </p>
@@ -451,7 +431,7 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
               )}
 
               {form.tools === 'full' && !['auto', 'bypass'].includes(form.permission) && (
-                <div className="rounded-lg border border-accent-border bg-accent-bg p-3 text-xs leading-relaxed text-text-secondary">
+                <div className="border-l-2 border-accent-border pl-3 py-1 text-xs leading-relaxed text-text-secondary">
                   <b className="text-accent">Shell will be blocked.</b> Tools is <code className="font-mono">full</code>, but the
                   <code className="mx-1 font-mono">{form.permission}</code> permission does not pre-approve Bash, so every
                   <code className="mx-1 font-mono">rg</code>/<code className="font-mono">find</code>/<code className="font-mono">git</code> call is auto-denied.
@@ -460,14 +440,14 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
               )}
 
               {form.permission === 'bypass' && (
-                <div className="rounded-lg border border-danger/20 bg-danger/10 p-3 text-xs leading-relaxed text-danger">
+                <div className="border-l-2 border-danger pl-3 py-1 text-xs leading-relaxed text-danger">
                   bypass disables every permission check. Use it only inside a container or VM. It also requires
                   <code className="mx-1 font-mono">allow_bypass</code> in Bridge settings.
                 </div>
               )}
 
               {restrictedConflict && (
-                <div className="rounded-lg border border-danger/20 bg-danger/10 p-3 text-xs leading-relaxed text-danger">
+                <div className="border-l-2 border-danger pl-3 py-1 text-xs leading-relaxed text-danger">
                   Restricted mode refuses <code className="font-mono">bypassPermissions</code>. Pick one: turn off
                   Restricted, or choose another Permission.
                 </div>
@@ -556,8 +536,8 @@ export default function AgentModal({ agent, existingIds, allowedRoots, modelMapp
           </section>
         </div>
 
-        <div className="border-t border-border bg-surface-900 px-6 py-4">
-          {error && <div className="mb-3 whitespace-pre-wrap break-words rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">{error}</div>}
+        <div className="border-t border-border px-6 py-4">
+          {error && <div className="mb-3 whitespace-pre-wrap break-words border-l-2 border-danger pl-3 py-1 text-sm text-danger">{error}</div>}
           <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-xs text-text-muted">
               {canSubmit ? 'Changes apply on the next turn.' : 'Fill in the required fields to save.'}

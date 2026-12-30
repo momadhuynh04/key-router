@@ -104,10 +104,22 @@ def _openai_tool_choice_to_anthropic(tool_choice: Any) -> Optional[Dict[str, Any
             return {"type": "any"}
         if tool_choice == "auto":
             return {"type": "auto"}
-        return None  # "none" — omit entirely
+        if tool_choice == "none":
+            return {"type": "none"}
+        return None
     if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
         return {"type": "tool", "name": tool_choice.get("function", {}).get("name", "")}
     return None
+
+
+def _map_anthropic_stop_to_openai(stop_reason: Optional[str], has_tool: bool = False) -> str:
+    if stop_reason in ("max_tokens", "length"):
+        return "length"
+    if stop_reason == "tool_use" or has_tool:
+        return "tool_calls"
+    if stop_reason == "content_filter":
+        return "content_filter"
+    return "stop"
 
 
 def openai_chat_to_anthropic(req: OpenAIRequest) -> AnthropicRequest:
@@ -119,7 +131,8 @@ def openai_chat_to_anthropic(req: OpenAIRequest) -> AnthropicRequest:
         text = _content_to_text(msg.content)
 
         if role in ("system", "developer"):
-            system_parts.append(text)
+            if text:
+                system_parts.append(text)
 
         elif role == "assistant":
             blocks: List[Dict[str, Any]] = []
@@ -131,16 +144,25 @@ def openai_chat_to_anthropic(req: OpenAIRequest) -> AnthropicRequest:
                     "type": "tool_use",
                     "id": tc.get("id") or f"toolu_{uuid.uuid4().hex}",
                     "name": fn.get("name", ""),
-                    "input": _safe_json_loads(fn.get("arguments"))
+                    "input": _safe_json_loads(fn.get("arguments")),
                 })
             messages.append(Message(role="assistant", content=blocks or [{"type": "text", "text": ""}]))
 
         elif role == "tool":
-            messages.append(Message(role="user", content=[{
+            tool_blocks = _content_to_blocks(msg.content)
+            tr_content: Any = tool_blocks if any(b.get("type") == "image" for b in tool_blocks) else text
+            tr_block = {
                 "type": "tool_result",
                 "tool_use_id": getattr(msg, "tool_call_id", "") or "",
-                "content": text
-            }]))
+                "content": tr_content,
+            }
+            # Collapse consecutive `role: "tool"` turns into a single Anthropic user message
+            if messages and messages[-1].role == "user" and isinstance(messages[-1].content, list) and all(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in messages[-1].content
+            ):
+                messages[-1].content.append(tr_block)
+            else:
+                messages.append(Message(role="user", content=[tr_block]))
 
         else:  # user
             blocks = _content_to_blocks(msg.content)
@@ -194,14 +216,14 @@ def _message_content_to_openai(resp: AnthropicResponse) -> Dict[str, Any]:
                 "type": "function",
                 "function": {
                     "name": block.get("name", ""),
-                    "arguments": json.dumps(block.get("input", {}))
-                }
+                    "arguments": json.dumps(block.get("input", {})),
+                },
             })
 
     message: Dict[str, Any] = {
         "role": "assistant",
         "content": "\n".join(text_parts) if text_parts else None,
-        "refusal": None
+        "refusal": None,
     }
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -209,7 +231,12 @@ def _message_content_to_openai(resp: AnthropicResponse) -> Dict[str, Any]:
 
 
 def anthropic_response_to_openai_chat(resp: AnthropicResponse, requested_model: str) -> Dict[str, Any]:
-    finish_reason = "tool_calls" if resp.stop_reason == "tool_use" else "stop"
+    has_tool = any(b.get("type") == "tool_use" for b in resp.content)
+    finish_reason = _map_anthropic_stop_to_openai(resp.stop_reason, has_tool=has_tool)
+    prompt_tokens = resp.usage.input_tokens
+    cached_tokens = resp.usage.cache_read_input_tokens
+    if cached_tokens > prompt_tokens:
+        prompt_tokens += cached_tokens
 
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -219,14 +246,14 @@ def anthropic_response_to_openai_chat(resp: AnthropicResponse, requested_model: 
         "choices": [{
             "index": 0,
             "message": _message_content_to_openai(resp),
-            "finish_reason": finish_reason
+            "finish_reason": finish_reason,
         }],
         "usage": _openai_usage(
-            prompt_tokens=resp.usage.input_tokens,
+            prompt_tokens=prompt_tokens,
             completion_tokens=resp.usage.output_tokens,
-            cached_tokens=resp.usage.cache_read_input_tokens,
+            cached_tokens=cached_tokens,
             reasoning_tokens=resp.usage.reasoning_tokens,
-        )
+        ),
     }
 
 
@@ -281,7 +308,7 @@ def _chunk(chat_id: str, model: str, delta: Dict[str, Any],
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
     if usage is not None:
         payload["usage"] = usage
@@ -302,6 +329,9 @@ async def anthropic_events_to_openai_stream(
     finish_reason: Optional[str] = None
     stop_reason: Optional[str] = None
     tool_index = -1
+    block_to_tool_idx: Dict[int, int] = {}
+    saw_stop = False
+    has_text = False
 
     yield _chunk(chat_id, requested_model, {"role": "assistant", "content": ""})
 
@@ -310,38 +340,50 @@ async def anthropic_events_to_openai_stream(
         event_type = data.get("type")
 
         if event_type == "message_start":
-            usage = data.get("message", {}).get("usage", {})
-            prompt_tokens = usage.get("input_tokens", 0)
+            usage = data.get("message", {}).get("usage", {}) or {}
+            if isinstance(usage, dict):
+                prompt_tokens = usage.get("input_tokens", 0) or prompt_tokens
+                if usage.get("cache_read_input_tokens"):
+                    cached_tokens = usage.get("cache_read_input_tokens", 0) or 0
+                if usage.get("reasoning_tokens"):
+                    reasoning_tokens = usage.get("reasoning_tokens", 0) or 0
 
         elif event_type == "content_block_start":
-            block = data.get("content_block", {})
+            anth_idx = int(data.get("index", 0) or 0)
+            block = data.get("content_block", {}) or {}
             if block.get("type") == "tool_use":
                 tool_index += 1
+                block_to_tool_idx[anth_idx] = tool_index
                 yield _chunk(chat_id, requested_model, {
                     "tool_calls": [{
                         "index": tool_index,
                         "id": _strip_toolu(block.get("id", "")),
                         "type": "function",
-                        "function": {"name": block.get("name", ""), "arguments": ""}
+                        "function": {"name": block.get("name", ""), "arguments": ""},
                     }]
                 })
 
         elif event_type == "content_block_delta":
-            delta = data.get("delta", {})
+            anth_idx = int(data.get("index", 0) or 0)
+            delta = data.get("delta", {}) or {}
             if delta.get("type") == "text_delta":
-                yield _chunk(chat_id, requested_model, {"content": delta.get("text", "")})
+                text_piece = delta.get("text", "")
+                if str(text_piece or "").strip():
+                    has_text = True
+                yield _chunk(chat_id, requested_model, {"content": text_piece})
             elif delta.get("type") == "input_json_delta":
+                mapped_idx = block_to_tool_idx.get(anth_idx, max(tool_index, 0))
                 yield _chunk(chat_id, requested_model, {
                     "tool_calls": [{
-                        "index": tool_index,
-                        "function": {"arguments": delta.get("partial_json", "")}
+                        "index": mapped_idx,
+                        "function": {"arguments": delta.get("partial_json", "")},
                     }]
                 })
 
         elif event_type == "message_delta":
             stop_reason = data.get("delta", {}).get("stop_reason")
             if stop_reason:
-                finish_reason = "tool_calls" if stop_reason == "tool_use" else "stop"
+                finish_reason = _map_anthropic_stop_to_openai(stop_reason, has_tool=tool_index >= 0)
             usage = data.get("usage", {}) or {}
             completion_tokens = usage.get("output_tokens", completion_tokens)
             if usage.get("input_tokens"):
@@ -363,7 +405,13 @@ async def anthropic_events_to_openai_stream(
             return
 
         elif event_type == "message_stop":
+            saw_stop = True
             break
+
+    if finish_reason is None:
+        finish_reason = "tool_calls" if tool_index >= 0 else "stop"
+    if cached_tokens > prompt_tokens:
+        prompt_tokens += cached_tokens
 
     if on_complete is not None:
         try:
@@ -371,6 +419,8 @@ async def anthropic_events_to_openai_stream(
                 "finish_reason": finish_reason,
                 "stop_reason": stop_reason,
                 "has_tool": tool_index >= 0,
+                "saw_stop": saw_stop,
+                "has_text": has_text,
             })
         except Exception:
             pass

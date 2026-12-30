@@ -8,48 +8,169 @@ import subprocess
 from config.codex_models import route_display_name
 
 PROXY_URL = "http://127.0.0.1:8082"
-CLAUDE_MANAGED_ROUTE_PREFIX = "key-router route '"
-CLAUDE_BUILTIN_ALIASES = {"opus", "sonnet", "haiku", "fable", "claude"}
+CLAUDE_MANAGED_ROUTE_PREFIX = "key-router model '"
+CLAUDE_MANAGED_ROUTE_PREFIXES = ("key-router route '", CLAUDE_MANAGED_ROUTE_PREFIX)
+
+
+def _is_managed_claude_row(row) -> bool:
+    return (
+        isinstance(row, dict)
+        and any(
+            str(row.get("description", "")).startswith(prefix)
+            for prefix in CLAUDE_MANAGED_ROUTE_PREFIXES
+        )
+    )
 
 IDE_DEFINITIONS = [
-    {"id": "vscode", "name": "VS Code", "binary": "code", "config_dir": "Code", "supports_claude_extension": True},
-    {"id": "vscodium", "name": "VSCodium", "binary": "codium", "config_dir": "VSCodium", "supports_claude_extension": True},
-    {"id": "cursor", "name": "Cursor", "binary": "cursor", "config_dir": "Cursor", "supports_claude_extension": True},
+    {"id": "vscode", "name": "VS Code", "binary": "code", "config_dir": "Code", "supports_claude_extension": True, "supports_codex_extension": True},
+    {"id": "vscodium", "name": "VSCodium", "binary": "codium", "config_dir": "VSCodium", "supports_claude_extension": True, "supports_codex_extension": True},
+    {"id": "cursor", "name": "Cursor", "binary": "cursor", "config_dir": "Cursor", "supports_claude_extension": True, "supports_codex_extension": True},
 ]
+
+CLIENT_DEFINITIONS = [
+    {"id": "claude", "name": "Claude Code", "binary": "claude"},
+    {"id": "codex", "name": "Codex CLI", "binary": "codex"},
+]
+
+
+def _get_config_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
+
+
+def _probe_binary_version(binary_path: str, timeout: int = 5) -> str:
+    try:
+        result = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=timeout)
+        return result.stdout.strip().split("\n")[0] if result.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _find_client_binary(client_id: str, binary_name: str) -> str:
+    found = shutil.which(binary_name)
+    if found:
+        return found
+    if client_id == "claude" and os.name != "nt":
+        home = os.path.expanduser("~")
+        for candidate in (
+            os.path.join(home, ".local", "bin", "claude"),
+            os.path.join(home, ".claude", "local", "claude"),
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return ""
+
+
+def _detect_client(client_id: str) -> dict:
+    spec = next((c for c in CLIENT_DEFINITIONS if c["id"] == client_id), None)
+    if not spec:
+        return {}
+    binary_path = _find_client_binary(spec["id"], spec["binary"])
+    if not binary_path:
+        return {}
+    return {
+        "binary": binary_path,
+        "version": _probe_binary_version(binary_path, timeout=5),
+        "name": spec["name"],
+        "last_detected": datetime.datetime.now().isoformat(),
+    }
+
+
+def client_installed(client_id: str) -> bool:
+    """True when Claude Code / Codex appears to be installed on this machine.
+
+    CLI binaries are authoritative. Extension-only installs often have no CLI on
+    PATH, so fall back to client state directories (ignoring key-router-only files).
+    """
+    spec = next((c for c in CLIENT_DEFINITIONS if c["id"] == client_id), None)
+    if not spec:
+        return False
+    if _find_client_binary(spec["id"], spec["binary"]):
+        return True
+    home = os.path.expanduser("~")
+    if client_id == "claude":
+        return os.path.isdir(os.path.join(home, ".claude"))
+    if client_id == "codex":
+        root = os.path.join(home, ".codex")
+        if not os.path.isdir(root):
+            return False
+        markers = ("auth.json", "models_cache.json", "sessions", "state_5.sqlite", "thread_history_1.sqlite")
+        return any(os.path.exists(os.path.join(root, marker)) for marker in markers)
+    return False
+
+
+def _detect_clients() -> dict:
+    detected = {}
+    for spec in CLIENT_DEFINITIONS:
+        info = _detect_client(spec["id"])
+        if info:
+            detected[spec["id"]] = info
+    return detected
+
 
 def _detect_ides():
     detected = {}
     for ide in IDE_DEFINITIONS:
         binary_path = shutil.which(ide["binary"])
         if binary_path:
-            version = ""
-            try:
-                result = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=5)
-                version = result.stdout.strip().split("\n")[0] if result.returncode == 0 else ""
-            except Exception:
-                pass
             detected[ide["id"]] = {
                 "binary": binary_path,
-                "version": version,
+                "version": _probe_binary_version(binary_path, timeout=5),
                 "name": ide["name"],
                 "config_dir": ide["config_dir"],
                 "supports_claude_extension": ide["supports_claude_extension"],
-                "last_detected": datetime.datetime.now().isoformat()
+                "supports_codex_extension": ide["supports_codex_extension"],
+                "last_detected": datetime.datetime.now().isoformat(),
             }
     return detected
 
+
+def _update_detected_section(*, clients=None, client_update=None, ides=None):
+    from config.store import read_config, write_config
+
+    path = _get_config_path()
+    data = read_config(path)
+    section = data.get("detected")
+    section = dict(section) if isinstance(section, dict) else {}
+    existing_clients = dict(section.get("clients")) if isinstance(section.get("clients"), dict) else {}
+    existing_ides = dict(section.get("ides")) if isinstance(section.get("ides"), dict) else {}
+
+    legacy_codex = data.pop("codex_cli_detected", None)
+    if isinstance(legacy_codex, dict) and legacy_codex.get("binary") and "codex" not in existing_clients:
+        existing_clients["codex"] = legacy_codex
+    legacy_ides = data.pop("ide_detected", None)
+    if isinstance(legacy_ides, dict):
+        for k, v in legacy_ides.items():
+            if isinstance(k, str) and isinstance(v, dict) and k not in existing_ides:
+                existing_ides[k] = v
+
+    if clients is not None:
+        existing_clients = dict(clients)
+    if client_update is not None:
+        cid, info = client_update
+        if info:
+            existing_clients[cid] = info
+        else:
+            existing_clients.pop(cid, None)
+    if ides is not None:
+        existing_ides = dict(ides)
+
+    data["detected"] = {
+        "clients": existing_clients,
+        "ides": existing_ides,
+    }
+    write_config(data, path)
+
+
 def _save_ide_detection(detected):
-    config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
-    data = {}
-    if os.path.exists(config_path):
-        with open(config_path, "r", encoding="utf-8") as f:
-            try:
-                data = json.load(f)
-            except json.JSONDecodeError:
-                pass
-    data["ide_detected"] = detected
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    _update_detected_section(ides=detected)
+
+
+def _save_client_detection(client_id: str, info: dict):
+    _update_detected_section(client_update=(client_id, info))
+
+
+def _save_all_detection(clients: dict, ides: dict):
+    _update_detected_section(clients=clients, ides=ides)
 
 def _get_ide_settings_path(config_dir):
     system = platform.system()
@@ -86,51 +207,6 @@ def _safe_merge_json(filepath, updates):
             json.dump(data, f, indent=2)
     return changed
 
-def _proxy_env() -> dict:
-    return {
-        "ANTHROPIC_BASE_URL": PROXY_URL,
-        "ANTHROPIC_API_KEY": "key-router",
-        "OPENAI_BASE_URL": f"{PROXY_URL}/v1",
-        "KEY_ROUTER_API_KEY": "key-router",
-        "FREECLAUDE_API_KEY": "key-router",
-    }
-
-def _claude_route_for_settings(data):
-    """Return (slug, target) for the Claude Code route matching its selected model."""
-    try:
-        from config.model_map import model_mapper
-
-        mappings = dict(model_mapper.get_all())
-        if not mappings:
-            return "", ""
-        current = str(data.get("model") or "").strip()
-        if current:
-            try:
-                key, target = model_mapper.match(current)
-                if key and target and key != "codex":
-                    return _claude_slug(key), target
-            except Exception:
-                pass
-        if "claude" in mappings and mappings["claude"]:
-            return _claude_slug("claude"), mappings["claude"]
-        for key, target in mappings.items():
-            if "claude" in str(key).lower() and target:
-                return _claude_slug(key), target
-    except Exception:
-        pass
-    return "", ""
-
-
-def _claude_slug(mapping_key):
-    """Prefix built-in aliases so Claude Code treats them as our custom model.
-
-    The prefixed id still resolves through ModelMapper's keyword/family fallback.
-    """
-    if mapping_key in CLAUDE_BUILTIN_ALIASES:
-        return f"kr-{mapping_key}"
-    return mapping_key
-
-
 def _claude_behaves_as(current_model):
     model = str(current_model or "").lower()
     if "opus" in model:
@@ -144,40 +220,75 @@ def _claude_behaves_as(current_model):
     return "claude-sonnet-4-6"
 
 
-def _apply_claude_model_display(data):
-    slug, target = _claude_route_for_settings(data)
-    if not slug or not target:
+def _claude_behaves_as_for_target(target, fallback_model=None):
+    lower = str(target or "").lower()
+    if "opus" in lower:
+        return "claude-opus-4-8"
+    if "sonnet" in lower:
+        return "claude-sonnet-4-6"
+    if "haiku" in lower:
+        return "claude-haiku-4-5"
+    if "fable" in lower:
+        return "claude-fable-5-1"
+    return _claude_behaves_as(fallback_model)
+
+
+def _apply_claude_model_display(data, force_default=False):
+    try:
+        from config import client_models
+
+        conf = client_models.get_client_config("claude")
+    except Exception:
         return False
+    default = conf["default_model"]
+    exposed = list(conf["selected"])
+    if not exposed and default:
+        exposed = [default]
+    if not exposed:
+        return False
+
     changed = False
     env = data.get("env")
-    if not isinstance(env, dict):
-        env = {}
-        data["env"] = env
-        changed = True
-    if env.get("ANTHROPIC_MODEL") != slug:
-        env["ANTHROPIC_MODEL"] = slug
-        changed = True
-    option = {
-        "model": slug,
-        "label": route_display_name(target),
-        "description": f"{CLAUDE_MANAGED_ROUTE_PREFIX}{slug}' -> {target}",
-        "behavesAs": _claude_behaves_as(data.get("model")),
-    }
-    # Keep the user's own rows; replace only key-router's managed row.
+    if isinstance(env, dict):
+        env_model = env.get("ANTHROPIC_MODEL")
+        if isinstance(env_model, str) and (
+            env_model.startswith("kr-") or env_model in exposed
+        ):
+            env.pop("ANTHROPIC_MODEL", None)
+            changed = True
+
+    current = str(data.get("model") or "").strip()
+    legacy_alias = current.lower() in {"claude", "codex", "opus", "sonnet", "haiku", "fable"}
+    should_replace = (
+        force_default
+        or not current
+        or legacy_alias
+        or (current not in exposed and "/" in current)
+    )
+    if default and should_replace:
+        if data.get("model") != default:
+            data["model"] = default
+            changed = True
+
+    rows = [
+        {
+            "model": target,
+            "label": route_display_name(target),
+            "description": f"{CLAUDE_MANAGED_ROUTE_PREFIX}{target}'",
+            "behavesAs": _claude_behaves_as_for_target(target),
+        }
+        for target in exposed
+    ]
     picker = data.get("modelPicker")
     if isinstance(picker, dict) and isinstance(picker.get("options"), list):
-        options = [
+        kept = [
             row for row in picker["options"]
-            if not (
-                isinstance(row, dict)
-                and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
-            )
+            if not _is_managed_claude_row(row)
         ]
-        options.append(option)
         new_picker = dict(picker)
-        new_picker["options"] = options
+        new_picker["options"] = kept + rows
     else:
-        new_picker = {"options": [option], "replaceBuiltInOptions": True}
+        new_picker = {"options": rows, "replaceBuiltInOptions": True}
     if data.get("modelPicker") != new_picker:
         data["modelPicker"] = new_picker
         changed = True
@@ -191,7 +302,7 @@ def _claude_points_at_proxy(data):
     return str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/") == PROXY_URL
 
 
-def _setup_claude_env():
+def _setup_claude_env(force_default=False):
     path = claude_settings_path()
     data = _read_json_file(path)
     changed = False
@@ -207,20 +318,24 @@ def _setup_claude_env():
         if env.get(key) != value:
             env[key] = value
             changed = True
-    if _apply_claude_model_display(data):
+    if _apply_claude_model_display(data, force_default=force_default):
         changed = True
     if changed:
         _write_json_file(path, data)
     return changed
 
 
-def sync_claude_model_display(settings_path=None):
-    """Refresh the model label in an already-configured Claude Code settings file."""
+def setup_claude_code(force_default=False):
+    return _setup_claude_env(force_default=force_default)
+
+
+def sync_claude_model_display(settings_path=None, force_default=False):
+    """Refresh the exposed model picker in a configured Claude Code settings file."""
     path = settings_path or claude_settings_path()
     data = _read_json_file(path)
     if not _claude_points_at_proxy(data):
         return False
-    if not _apply_claude_model_display(data):
+    if not _apply_claude_model_display(data, force_default=force_default):
         return False
     _write_json_file(path, data)
     return True
@@ -256,18 +371,15 @@ def claude_code_configured() -> bool:
 
 
 def _remove_ide_login_override():
-    """Drop `claudeCode.disableLoginPrompt` so the extension's own login prompt works again."""
+    """Drop `claudeCode.disableLoginPrompt` from all IDEs (legacy helper)."""
     removed = []
     for ide in IDE_DEFINITIONS:
         path = _get_ide_settings_path(ide["config_dir"])
-        data = _read_json_file(path)
-        if data.get("claudeCode.disableLoginPrompt") is True:
-            data.pop("claudeCode.disableLoginPrompt", None)
-            try:
-                _write_json_file(path, data)
-            except OSError:
-                continue
-            removed.append(path)
+        try:
+            if uninstall_ide_settings(ide["config_dir"]):
+                removed.append(path)
+        except OSError:
+            continue
     return removed
 
 
@@ -293,8 +405,7 @@ def uninstall_claude_code(settings_path=None):
         if isinstance(picker, dict) and isinstance(picker.get("options"), list):
             managed_options = [
                 row for row in picker["options"]
-                if isinstance(row, dict)
-                and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
+                if _is_managed_claude_row(row)
             ]
         managed_models = {row.get("model") for row in managed_options if row.get("model")}
         env_model = env.get("ANTHROPIC_MODEL")
@@ -303,16 +414,16 @@ def uninstall_claude_code(settings_path=None):
             removed.append("ANTHROPIC_MODEL")
         if not env:
             data.pop("env", None)
+        if data.get("model") in managed_models:
+            data.pop("model", None)
+            removed.append("model")
     if isinstance(data.get("modelPicker"), dict):
         picker = data["modelPicker"]
         options = picker.get("options")
         if isinstance(options, list):
             kept = [
                 row for row in options
-                if not (
-                    isinstance(row, dict)
-                    and str(row.get("description", "")).startswith(CLAUDE_MANAGED_ROUTE_PREFIX)
-                )
+                if not _is_managed_claude_row(row)
             ]
             if len(kept) != len(options):
                 removed.append("modelPicker")
@@ -328,7 +439,6 @@ def uninstall_claude_code(settings_path=None):
         "changed": bool(removed),
         "settings_path": path,
         "removed": removed,
-        "ide_settings": _remove_ide_login_override(),
     }
 
 def _setup_ide_settings(config_dir):
@@ -337,82 +447,48 @@ def _setup_ide_settings(config_dir):
         "claudeCode.disableLoginPrompt": True
     })
 
-def _launch_ide(binary, cwd):
-    env = os.environ.copy()
-    env.update(_proxy_env())
-    subprocess.Popen([binary, "--new-window", cwd], start_new_session=True, env=env)
 
-def _find_linux_terminal():
-    terminals = [
-        "gnome-terminal", "konsole", "xfce4-terminal", "lxterminal",
-        "alacritty", "kitty", "foot", "terminology", "xterm"
-    ]
-    for term in terminals:
-        if shutil.which(term):
-            return term
-    return None
+def _ide_config_root(config_dir: str) -> str:
+    return os.path.dirname(os.path.dirname(_get_ide_settings_path(config_dir)))
 
-def _launch_terminal(cmd, cwd):
-    system = platform.system()
-    env = os.environ.copy()
-    env.update(_proxy_env())
-    if system == "Windows":
-        import base64
-        ps_cmd = cmd.replace('&&', ';')
-        encoded = base64.b64encode(ps_cmd.encode('utf-16-le')).decode('ascii')
-        return subprocess.Popen(
-            f'start "" powershell -NoExit -EncodedCommand {encoded}',
-            shell=True, cwd=cwd, env=env
-        )
-    elif system == "Linux":
-        terminal = _find_linux_terminal()
-        if not terminal:
-            raise RuntimeError("No terminal emulator found. Install gnome-terminal, konsole, xterm, etc.")
-        if terminal == "gnome-terminal":
-            term_cmd = [terminal, "--working-directory", cwd, "--", "bash", "-c", f"{cmd}; exec bash"]
-        elif terminal == "konsole":
-            term_cmd = [terminal, "--workdir", cwd, "-e", "bash", "-c", f"{cmd}; exec bash"]
-        elif terminal == "kitty":
-            term_cmd = [terminal, "--directory", cwd, "bash", "-c", f"{cmd}; exec bash"]
-        elif terminal == "alacritty":
-            term_cmd = [terminal, "--working-directory", cwd, "-e", "bash", "-c", f"{cmd}; exec bash"]
-        elif terminal == "foot":
-            term_cmd = [terminal, "--working-directory", cwd, "bash", "-c", f"{cmd}; exec bash"]
-        else:
-            term_cmd = [terminal, "-e", f"bash -c 'cd {cwd} && {cmd}; exec bash'"]
-        return subprocess.Popen(term_cmd, env=env, start_new_session=True)
-    else:
-        escaped_cwd = cwd.replace('"', '\\"')
-        escaped_cmd = cmd.replace('"', '\\"')
-        apple_script = f'tell app "Terminal" to do script "cd \\"{escaped_cwd}\\"; {escaped_cmd}"'
-        return subprocess.Popen(
-            ["osascript", "-e", apple_script],
-            env=env
-        )
 
-def _resolve_launch(request, cli_cmd: str):
-    import urllib.parse
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    target_cwd = base_dir
-    if request.repo_url:
-        projects_dir = os.path.join(base_dir, "projects")
-        os.makedirs(projects_dir, exist_ok=True)
-        parsed_url = urllib.parse.urlparse(request.repo_url)
-        path_parts = parsed_url.path.strip("/").split("/")
-        repo_name = path_parts[-1] if path_parts else "repo"
-        if repo_name.endswith(".git"):
-            repo_name = repo_name[:-4]
-        repo_path = os.path.join(projects_dir, repo_name)
-        if os.path.exists(repo_path):
-            cmd = f'cd "{repo_path}" && {cli_cmd}'
-        else:
-            cmd = f'cd "{projects_dir}" && git clone {request.repo_url} && cd "{repo_name}" && {cli_cmd}'
-    else:
-        if request.path and os.path.isdir(request.path):
-            target_cwd = request.path
-        cmd = cli_cmd
-    return cmd, target_cwd
+def ide_installed(ide: dict) -> bool:
+    """True when the IDE binary or its user config/extensions folder exists."""
+    binary = str(ide.get("binary") or "")
+    if binary and shutil.which(binary):
+        return True
+    home = os.path.expanduser("~")
+    extensions_dirs = {
+        "vscode": (".vscode",),
+        "vscodium": (".vscode-oss",),
+        "cursor": (".cursor",),
+    }
+    for rel in extensions_dirs.get(str(ide.get("id") or ""), ()):
+        if os.path.isdir(os.path.join(home, rel)):
+            return True
+    config_dir = str(ide.get("config_dir") or "")
+    return bool(config_dir) and os.path.isdir(_ide_config_root(config_dir))
 
+
+def ide_configured(config_dir: str) -> bool:
+    data = _read_json_file(_get_ide_settings_path(config_dir))
+    return data.get("claudeCode.disableLoginPrompt") is True
+
+
+def sync_ide_settings(config_dir: str) -> bool:
+    if not ide_configured(config_dir):
+        return False
+    return _setup_ide_settings(config_dir)
+
+
+def uninstall_ide_settings(config_dir: str) -> bool:
+    path = _get_ide_settings_path(config_dir)
+    data = _read_json_file(path)
+    if data.get("claudeCode.disableLoginPrompt") is not True:
+        return False
+    data.pop("claudeCode.disableLoginPrompt", None)
+    _write_json_file(path, data)
+    return True
 
 def init_routers_file():
     pass

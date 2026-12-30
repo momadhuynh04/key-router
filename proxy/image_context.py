@@ -57,7 +57,7 @@ def route_key_for(requested_model: str) -> str:
     `codex`, an exact model alias), falling back to the requested model itself.
     """
     direct = requested_model.split("/", 1)[0] if "/" in requested_model else ""
-    if direct and direct in {"openrouter", "deepseekplatform", "googleaistudio"}:
+    if direct and direct in {"openrouter", "deepseekplatform", "googleaistudio", "commandcode"}:
         return direct
     try:
         from config.custom_providers import load_custom_providers

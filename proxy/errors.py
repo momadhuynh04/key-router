@@ -7,17 +7,27 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi.responses import JSONResponse
 
-_CONTEXT_ERROR_MARKERS = (
+_STRICT_CONTEXT_ERROR_MARKERS = (
     "context_length_exceeded",
     "maximum context length",
     "exceeds the model's maximum context",
     "context length exceeded",
-    "context window",
     "prompt is too long",
     "exceed context limit",
     "input token count exceeds",
-    "maximum number of tokens",
     "too many tokens",
+)
+
+_SOFT_CONTEXT_ERROR_MARKERS = (
+    "context window",
+    "maximum number of tokens",
+)
+
+_MAX_TOKENS_PARAM_MARKERS = (
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "maxoutputtokens",
 )
 
 
@@ -25,7 +35,14 @@ def is_context_length_error(text: Any) -> bool:
     if not isinstance(text, str):
         text = str(text or "")
     lowered = text.lower()
-    return any(marker in lowered for marker in _CONTEXT_ERROR_MARKERS)
+    if any(marker in lowered for marker in _STRICT_CONTEXT_ERROR_MARKERS):
+        return True
+    if any(marker in lowered for marker in _SOFT_CONTEXT_ERROR_MARKERS):
+        # Avoid mistaking an invalid `max_tokens` parameter error for prompt overflow
+        if any(p in lowered for p in _MAX_TOKENS_PARAM_MARKERS) and "input" not in lowered and "prompt" not in lowered:
+            return False
+        return True
+    return False
 
 
 @dataclass
@@ -38,18 +55,45 @@ class ErrorInfo:
 
 
 def parse_error_payload(payload: Any, status: int = 400) -> ErrorInfo:
+    # Gemini streaming errors sometimes arrive wrapped in a 1-element list: [{"error": {...}}]
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        payload = payload[0]
     message = ""
     code = error_type = param = None
     if isinstance(payload, dict):
         inner = payload.get("error")
         if isinstance(inner, dict):
             message = inner.get("message") or ""
-            if isinstance(inner.get("code"), str):
-                code = inner["code"]
+            raw_code = inner.get("code")
+            if isinstance(raw_code, str):
+                code = raw_code
+            elif isinstance(raw_code, int) and 400 <= raw_code < 600 and status == 500:
+                status = raw_code
+            if isinstance(inner.get("status"), str) and not error_type:
+                error_type = inner["status"]
             if isinstance(inner.get("type"), str):
                 error_type = inner["type"]
             if isinstance(inner.get("param"), str):
                 param = inner["param"]
+            metadata = inner.get("metadata")
+            if isinstance(metadata, dict):
+                detail = ""
+                raw = metadata.get("raw")
+                if isinstance(raw, str) and raw.strip():
+                    try:
+                        raw_error = (json.loads(raw) or {}).get("error")
+                        if isinstance(raw_error, dict):
+                            detail = str(raw_error.get("message") or "")
+                        elif raw_error:
+                            detail = str(raw_error)
+                    except (json.JSONDecodeError, TypeError, AttributeError):
+                        detail = raw.strip()
+                if detail:
+                    provider_name = str(metadata.get("provider_name") or "").strip()
+                    message = (
+                        f"{message} ({provider_name}: {detail})"
+                        if provider_name else f"{message} ({detail})"
+                    )
         elif isinstance(inner, str):
             message = inner
         else:
@@ -137,7 +181,22 @@ def anthropic_error(
     message: str,
     error_type: Optional[str] = None,
 ) -> JSONResponse:
-    resolved = error_type or ("rate_limit_error" if status_code == 429 else "api_error")
+    if error_type:
+        resolved = error_type
+    elif status_code == 429:
+        resolved = "rate_limit_error"
+    elif status_code == 529:
+        resolved = "overloaded_error"
+    elif status_code == 400:
+        resolved = "invalid_request_error"
+    elif status_code == 401:
+        resolved = "authentication_error"
+    elif status_code == 403:
+        resolved = "permission_error"
+    elif status_code == 404:
+        resolved = "not_found_error"
+    else:
+        resolved = "api_error"
     return JSONResponse(
         status_code=status_code,
         content={"type": "error", "error": {"type": resolved, "message": _sanitize(message)}},
@@ -154,7 +213,7 @@ def openai_error(
 ) -> JSONResponse:
     error: Dict[str, Any] = {
         "message": _sanitize(message),
-        "type": error_type or "api_error",
+        "type": error_type or ("invalid_request_error" if status_code == 400 else "api_error"),
         "code": code,
     }
     if param is not None:
@@ -169,7 +228,7 @@ def responses_failed_payload(
 ) -> Dict[str, Any]:
     code = info.code
     if not code:
-        code = "context_length_exceeded" if is_context_length_error(info.message) else "api_error"
+        code = "context_length_exceeded" if is_context_length_error(info.message) else "server_error"
     error: Dict[str, Any] = {"code": code, "message": _sanitize(info.message)}
     if info.error_type:
         error["type"] = info.error_type

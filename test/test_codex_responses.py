@@ -433,8 +433,62 @@ def test_custom_exec_tool_gets_exec_command_schema():
     tool = next(t for t in result.tools or [] if t["name"] == "exec_command")
     assert "cmd" in tool["input_schema"]["properties"]
     assert tool["input_schema"]["required"] == ["cmd"]
+    assert "shell" in tool["description"].lower()
+    assert "javascript" not in tool["description"].lower()
     names = {t["name"] for t in result.tools or []}
     assert {"view_image", "write_stdin"} <= names
+
+
+def test_hallucinated_exec_tool_use_roundtrips_as_custom_exec():
+    """Weak models sometimes call `exec` with JS despite the exec_command mapping.
+
+    Turning that into a bare function_call named `exec` makes Codex reject it
+    with "tool exec invoked with incompatible payload"; emit the real custom
+    tool call instead so Codex can run the JavaScript.
+    """
+    req = _build_request(tools=[
+        {"type": "namespace", "name": "functions", "tools": [
+            {"type": "custom", "name": "exec", "description": "Run JavaScript"},
+        ]},
+    ])
+    result = responses_to_anthropic(req)
+    assert result.tool_meta["exec"] == {
+        "name": "exec",
+        "namespace": "functions",
+        "custom": True,
+    }
+    resp = _anthropic_response([
+        {"type": "tool_use", "id": "toolu_c3", "name": "exec", "input": {"code": "text('hi')"}},
+    ], stop_reason="tool_use")
+    out = anthropic_response_to_responses_object(
+        resp, "gpt-5-codex", tool_schemas={"exec_command": {}},
+        tool_meta=result.tool_meta,
+    )
+    item = out["output"][0]
+    assert item["type"] == "custom_tool_call"
+    assert item["name"] == "exec"
+    assert item["namespace"] == "functions"
+    assert item["input"] == "text('hi')"
+
+
+def test_dotted_functions_exec_call_roundtrips_as_custom_exec():
+    req = _build_request(tools=[
+        {"type": "namespace", "name": "functions", "tools": [
+            {"type": "custom", "name": "exec", "description": "Run JavaScript"},
+        ]},
+    ])
+    result = responses_to_anthropic(req)
+    resp = _anthropic_response([
+        {"type": "tool_use", "id": "toolu_c4", "name": "functions.exec", "input": {"input": "text(1)"}},
+    ], stop_reason="tool_use")
+    out = anthropic_response_to_responses_object(
+        resp, "gpt-5-codex", tool_schemas={"exec_command": {}},
+        tool_meta=result.tool_meta,
+    )
+    item = out["output"][0]
+    assert item["type"] == "custom_tool_call"
+    assert item["name"] == "exec"
+    assert item["input"] == "text(1)"
 
 
 def test_function_call_output_images_become_image_blocks():

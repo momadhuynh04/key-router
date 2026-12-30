@@ -254,17 +254,15 @@ export default function TestLabPanel() {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <div className="mb-5">
           <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Test lab</h2>
           <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-text-secondary">
-            {scenario === 'web-search'
-              ? 'Run one headless turn that must call the proxy web_search tool and cite real sources. The proxy performs the search, so the run is judged on the URLs the agent reports.'
-              : scenario === 'image-pruning'
-                ? 'Run one headless turn that reads the proxy image limits and reports them. The checks compare what the agent saw with the limits the proxy recorded for the run.'
-                : 'Run one headless agent turn and verify image understanding, file writing, OS/language discovery and a Markdown review.'}
+            {scenario === 'image-pruning'
+              ? 'Run one headless turn that reads the proxy image limits and reports them. The checks compare what the agent saw with the limits the proxy recorded for the run.'
+              : 'Run one headless agent turn and verify image understanding, file writing, OS/language discovery and a Markdown review.'}
             {' '}Model overrides use <code className="rounded border border-border bg-surface-850 px-1.5 py-0.5 font-mono text-xs">provider/model</code> and
-            bypass Model routing; plain names use the current route.
+            bypass client defaults; plain names use the default route.
           </p>
         </div>
 
@@ -292,7 +290,7 @@ export default function TestLabPanel() {
                 onClick={() => setLane(id)}
                 disabled={disabled}
                 title={!available(id) ? `${laneLabel} was not found in PATH` : undefined}
-                className={`px-4 py-1.5 rounded-full text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${lane === id ? 'bg-white text-surface-950 shadow-sm' : 'text-text-muted hover:text-text-secondary'}`}
+                className={`px-4 py-1.5 rounded-full text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${lane === id ? 'bg-brand text-white shadow-sm' : 'text-text-muted hover:text-text-secondary'}`}
               >{laneLabel}</button>
             )
           })}
@@ -319,12 +317,12 @@ export default function TestLabPanel() {
             </p>
           </div>
           <div>
-            <label className={labelCls}>Image {scenario === 'web-search' || scenario === 'image-pruning' ? '(not used)' : '(optional)'}</label>
+            <label className={labelCls}>Image {scenario === 'image-pruning' ? '(not used)' : '(optional)'}</label>
             <input
               ref={fileInputRef}
               type="file"
               accept="image/png,image/jpeg,image/webp,image/gif"
-              disabled={running || scenario === 'web-search' || scenario === 'image-pruning'}
+                disabled={running || scenario === 'image-pruning'}
               onChange={e => pickImage(e.target.files?.[0])}
               className="hidden"
             />
@@ -332,7 +330,7 @@ export default function TestLabPanel() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={running || scenario === 'web-search' || scenario === 'image-pruning'}
+                disabled={running || scenario === 'image-pruning'}
                 className="h-9 shrink-0 rounded-full border border-border bg-surface-850 px-4 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-800 disabled:cursor-not-allowed disabled:opacity-40"
               >Choose image…</button>
               <span className="min-w-0 flex-1 truncate text-xs text-text-muted">{image ? image.name : 'No file chosen'}</span>
@@ -361,7 +359,7 @@ export default function TestLabPanel() {
         </div>
 
         {meta && activeScenario && (
-          <div className="mt-5 rounded-xl border border-border bg-surface-850 p-4">
+          <div className="mt-5 border-y border-border py-4">
             <p className="text-[11px] font-medium tracking-widest uppercase text-text-muted mb-2">Scenario · {activeScenario.label}</p>
             <div className="flex flex-wrap gap-2">
               {activeScenario.checks.map(item => (
@@ -369,20 +367,18 @@ export default function TestLabPanel() {
               ))}
             </div>
             <p className="mt-2 text-xs text-text-muted">
-              {scenario === 'web-search'
-                ? 'Uses the built-in web search backend (Bing RSS + HTML fallback); check Settings → Web search for availability.'
-                : scenario === 'image-pruning'
-                  ? 'Uses Settings → Image context. The run passes when the agent reports the limits and pruning was enabled while it ran.'
-                  : `Detected on this machine: ${meta.languages.length ? meta.languages.join(', ') : 'no known toolchains'}`}
+              {scenario === 'image-pruning'
+                ? 'Uses Settings → Image context. The run passes when the agent reports the limits and pruning was enabled while it ran.'
+                : `Detected on this machine: ${meta.languages.length ? meta.languages.join(', ') : 'no known toolchains'}`}
             </p>
           </div>
         )}
 
-        {error && <div className="mt-4 rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">{error}</div>}
+        {error && <div className="mt-4 border-l-2 border-danger pl-3 py-1 text-sm text-danger">{error}</div>}
       </div>
 
       {run && (
-        <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+        <div className="border-b border-border pb-6">
           <div className="flex flex-wrap items-center gap-3">
             <h3 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Run {run.id}</h3>
             <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${RUN_STATUS[run.status]}`}>{run.status}</span>
@@ -394,10 +390,10 @@ export default function TestLabPanel() {
             {run.has_image && <span className="rounded-full border border-brand-border bg-brand-bg px-2 py-0.5 text-[10px] text-brand">image</span>}
           </div>
 
-          {run.error && <div className="mt-3 rounded-lg border border-danger/20 bg-danger/10 p-3 text-sm text-danger">{run.error}</div>}
+          {run.error && <div className="mt-3 border-l-2 border-danger pl-3 py-1 text-sm text-danger">{run.error}</div>}
 
           {run.image_prune && (
-            <div className="mt-3 rounded-xl border border-border bg-surface-850 px-3 py-2 text-xs text-text-secondary">
+            <div className="mt-3 border-b border-border py-2 text-xs text-text-secondary">
               Image pruning · {run.image_prune.total_pruned} image(s) pruned over {run.image_prune.requests} request(s)
               {' · '}cap {run.image_prune.limit}, keep newest {run.image_prune.keep_recent}
               {' · '}{run.image_prune.enabled ? 'enabled' : 'disabled'}
@@ -406,7 +402,7 @@ export default function TestLabPanel() {
 
           <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
             {run.checks.map(check => (
-              <div key={check.id} className="rounded-xl border border-border bg-surface-850 px-3 py-2">
+              <div key={check.id} className="border-b border-border py-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-text-secondary">{check.label}</span>
                   <Pill status={check.status}>{check.status}</Pill>
@@ -419,17 +415,17 @@ export default function TestLabPanel() {
           {run.final_text && (
             <div className="mt-5">
               <p className={labelCls}>Agent answer</p>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-xl border border-border bg-surface-850 p-4 text-xs leading-relaxed text-text-secondary">{run.final_text}</pre>
+              <pre className="max-h-72 overflow-auto whitespace-pre-wrap border-y border-border py-4 text-xs leading-relaxed text-text-secondary">{run.final_text}</pre>
             </div>
           )}
 
           <div className="mt-5">
             <p className={labelCls}>Timeline ({run.steps.length})</p>
-            <div className="max-h-72 space-y-2 overflow-auto rounded-xl border border-border bg-surface-850 p-3">
+            <div className="max-h-72 space-y-2 overflow-auto border-y border-border py-3">
               {run.steps.length === 0 ? (
                 <p className="text-xs text-text-muted">Waiting for the first step…</p>
               ) : run.steps.map((step, index) => (
-                <div key={`${step.id || index}`} className="rounded-lg border border-border bg-surface-900 px-3 py-2">
+                <div key={`${step.id || index}`} className="border-l border-border pl-3 py-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded-full border border-border px-2 py-0.5 text-[10px] uppercase tracking-wider text-text-muted">{step.kind}</span>
                     <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{step.label}</span>
@@ -448,7 +444,7 @@ export default function TestLabPanel() {
             <div className="mt-5 space-y-2">
               <p className={labelCls}>Artifacts</p>
               {run.artifacts.map(artifact => (
-                <details key={artifact.name} className="rounded-xl border border-border bg-surface-850">
+                <details key={artifact.name} className="border-y border-border">
                   <summary className="cursor-pointer px-3 py-2 text-xs text-text-secondary">
                     <span className="font-mono text-brand">{artifact.name}</span>
                     <span className="ml-2 text-text-muted">{formatBytes(artifact.size)}</span>
@@ -465,17 +461,17 @@ export default function TestLabPanel() {
             </div>
           )}
 
-          <details className="mt-5 rounded-xl border border-border bg-surface-850">
+          <details className="mt-5 border-y border-border">
             <summary className="cursor-pointer px-3 py-2 text-xs text-text-secondary">Full transcript</summary>
             <pre className="max-h-80 overflow-auto whitespace-pre-wrap border-t border-border px-3 py-2 text-[11px] leading-relaxed text-text-muted">{run.transcript || '(empty)'}</pre>
           </details>
         </div>
       )}
 
-      <div className="rounded-2xl border border-border bg-surface-900 p-5 lg:p-6">
+      <div className="border-b border-border pb-6">
         <h3 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary mb-3">Recent runs</h3>
         {runs.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border bg-surface-850 py-8 text-center text-sm text-text-muted">
+          <div className="border-y border-dashed border-border py-8 text-center text-sm text-text-muted">
             No test runs yet.
           </div>
         ) : (
@@ -484,7 +480,7 @@ export default function TestLabPanel() {
               <button
                 key={item.id}
                 onClick={() => openRun(item.id)}
-                className="flex w-full flex-wrap items-center gap-3 rounded-xl border border-border bg-surface-850 px-3 py-2 text-left transition-colors hover:bg-surface-800"
+                className="flex w-full flex-wrap items-center gap-3 border-b border-border py-2 text-left transition-colors hover:bg-surface-800"
               >
                 <span key="status" className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${RUN_STATUS[item.status]}`}>{item.status}</span>
                 <span className="text-xs text-text-secondary">{item.cli}</span>
