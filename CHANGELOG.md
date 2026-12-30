@@ -9,7 +9,7 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 
 ### Added
 
-- **Built-in Command Code provider** (`commandcode`) — `CommandCodeProvider`
+- **Built-in Command Code provider** (`commandcode`, first of three providers in #16 — NVIDIA NIM and Xiaomi MiMo remain open for later) — `CommandCodeProvider`
   inherits `OpenAIBaseProvider`, uses `https://api.commandcode.ai/provider/v1` as its default base
   URL (overridable in Settings) and owns `secrets.json::keys.commandcode` so it no longer has to
   be a hand-made custom provider. Direct addressing keeps slashes in the model id
