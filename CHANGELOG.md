@@ -40,8 +40,7 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   Connect/Sync labels and Remove targets follow the installed/connected clients.
 - **Shared model config** — `config.json::client_models` stores one shared `default_model` +
   `selected` list (legacy per-client configs migrate automatically); saving also keeps legacy
-  `model_mappings` family routes in sync for bridge agents and old aliases (`claude`, `codex`).
-  `AgentModal` now accepts direct `provider/model` ids via a datalist instead of routing aliases.
+  `model_mappings` family routes in sync for old aliases (`claude`, `codex`).
 - **Model pickers in both clients** — Claude Code gets one managed `modelPicker` row per exposed
   direct model (with `behavesAs` chosen from the target family, default Sonnet) and a managed
   default `model`, with any managed `ANTHROPIC_MODEL` env override removed so `/model` switching
@@ -63,6 +62,15 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 - **Skills tab replaces Agent launcher** — the legacy launcher UI and launch endpoints were removed.
   The tab is now **Skills** with a project-folder selector (path input, Browse, and remembered
   `recent_dirs`) feeding project-level skill management; `POST /api/recent-dirs` remembers folders.
+- **Docker packaging (#18)** — multi-stage `Dockerfile` (Node 22 builds `webui/dist`, Python
+  3.11-slim serves it) and `compose.yaml`: publishes only `127.0.0.1:8082`, sets `HOST=0.0.0.0`
+  inside the container, reuses the `/api/health` probe, and bind-mounts `config.json`,
+  `secrets.json` and `.key-router/` for persistent state; `secrets.example.json` and `.dockerignore`
+  included. `KEY_ROUTER_RELOAD=0` runs `cli.main` without reload/watch in containers.
+- **Node E2E suite (#15)** — `e2e/index.mjs` (Node built-ins only) boots the real proxy against a
+  fake OpenAI-compatible + Anthropic-native upstream and tests all three ingresses
+  (stream/non-stream text, tool calls/results, thinking/reasoning, image pruning, upstream HTTP 400
+  and in-stream 200 errors). Run with `npm run e2e` / `node e2e/index.mjs`.
 - **Codex context window setting** — Codex decides auto-compaction from its own
   `model_context_window`, not from the proxy, while the routed backend (`codex` → any custom
   provider model) can have a very different window. **Settings → Runtime → Codex context window**
@@ -111,6 +119,11 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   terminal/IDE launch buttons and `/api/launch`, `/api/codex-launch`, `/api/ide-launch`,
   `/api/ide-setup` endpoints. Client/IDE setup now lives in Client integration; project folders
   remain available for Skills.
+- **Agent bridge retired (#17)** — removed `bridge/` (`:8083`), `/api/bridge/*`, `/api/agents*`,
+  the Agents tab, `agents.json` agent specs and `agents.example.json`. Test lab dependencies moved
+  to `proxy/testlab_runner.py`; the workspace safety fence moved to `config.json::allowed_roots`
+  (legacy `agents.json::allowed_roots` is read as fallback and migrated on startup; Settings →
+  Allowed roots edits it; `GET/PUT /api/allowed-roots` serves tests/tools).
 
 ### Changed
 
@@ -123,6 +136,10 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
 - **Dashboard color themes** — Settings → Appearance now switches between **Default** (graphite +
   sky), **Night blue** (deep navy + blue) and **Soft pink** (blush + rose). Colors are driven by CSS
   variables (`tailwind.config.js` + `index.css`), persist in `localStorage` and apply immediately.
+- **CI hardening (#19)** — CI now caches pip/npm, uses `npm ci` + `npm run lint` on both OSes,
+  runs pytest with `--tb=short` + JUnit XML uploads (Ubuntu/Windows Python 3.11 + Ubuntu 3.13), adds
+  an E2E job, pins `platform.system()` to Linux in tests by default, and sets UTF-8 env vars on
+  Windows. Docker operations are documented for localhost-only exposure.
 - **Normalized `config.json` & symmetric client detection** — added `config/store.py` for shared
   atomic writes, canonical key ordering, and startup migration. `client_models` is now the single
   source of truth (`ModelMapper` derives `claude`/`codex` family fallbacks from
@@ -130,8 +147,8 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   explicit custom aliases). Replaced legacy split `ide_detected` + `codex_cli_detected` with a
   unified `detected: { clients: { claude, codex }, ides: { ... } }` block (IDEs now report both
   `supports_claude_extension` and `supports_codex_extension`), added `/api/clients-detect` and
-  `/api/claude-detect`, and updated the Agent launcher UI to detect and display both Claude Code
-  and Codex CLIs symmetrically.
+  `/api/claude-detect`, and exposed symmetric client detection in Client integration (the legacy
+  Agent launcher UI was removed; see Skills/IDE rows).
 
 ### Fixed
 
@@ -351,7 +368,9 @@ default `28000000`, per-route override supported):
 - Arch Linux, Python **3.14.6**
 - Claude Code **2.1.319** (CLI) and **2.1.358** (VS Code/VSCodium extension — live E2E verified)
 - Codex **0.180.0-alpha.5.1** (VSCodium extension — live `exec_command` & `apply_patch` E2E verified) and **0.179.0** (VS Code extension)
-- `python -m pytest` — **610 passed**
+- `python -m pytest` — **494 passed**
+- `npm run e2e` — **14/14 passed**
+- Docker: `docker compose config`, `docker build`, container `/api/health` + dashboard smoke-tested
 - `webui`: `npm run build` + `npm run lint` (0 warnings, 0 errors)
 
 ## [0.1.34] — 2026-12-08

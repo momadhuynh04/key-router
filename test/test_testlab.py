@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from bridge.config import AgentSpec, BridgeConfig
-from bridge.registry import codex_argv
+from proxy.testlab_runner import codex_argv
+from config import workspace
 from proxy import testlab
 from proxy.app import create_app
 from proxy.router import provider_router
@@ -100,16 +100,11 @@ async def fake_run_cli(cfg, argv, cwd, prompt, chat_key, agent_id, turns):
 def env(tmp_path, monkeypatch):
     workdir = tmp_path / "project"
     workdir.mkdir()
-    cfg = BridgeConfig(
-        allowed_roots=[str(tmp_path)],
-        key_router_url="http://127.0.0.1:8082",
-        turn_timeout_sec=60,
-    )
-    monkeypatch.setattr("proxy.testlab.bridge_config.ensure_config", lambda: cfg)
+    workspace.set_allowed_roots([str(tmp_path)])
     monkeypatch.setattr("proxy.testlab.cli_available", lambda cli: cli in ("claude", "codex"))
     monkeypatch.setattr("proxy.testlab.detect_languages", lambda: ["Python"])
     monkeypatch.setattr("config.codex_config.setup_codex_config", lambda **kwargs: False)
-    monkeypatch.setattr("proxy.testlab.bridge_runner.run_cli", fake_run_cli)
+    monkeypatch.setattr("proxy.testlab_runner.run_cli", fake_run_cli)
 
     testlab.RUNS.clear()
     testlab.TASKS.clear()
@@ -277,16 +272,7 @@ def test_direct_provider_model_resolution():
 
 
 def test_codex_argv_attaches_images(tmp_path):
-    agent = AgentSpec(
-        id="testlab",
-        cli="codex",
-        workdir=str(tmp_path),
-        permission="ci",
-        effort="high",
-        tools="full",
-    )
-
-    argv = codex_argv(agent, tmp_path, None, False, ["/tmp/shot.png"])
+    argv = codex_argv(model="", workdir=tmp_path, image_paths=["/tmp/shot.png"])
 
     assert "--skip-git-repo-check" in argv
     assert argv[argv.index("-i") + 1] == "/tmp/shot.png"

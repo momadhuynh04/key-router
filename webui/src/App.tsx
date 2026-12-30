@@ -2,13 +2,10 @@ import { useState, useEffect } from 'react'
 import CustomProvidersPanel from './CustomProvidersPanel'
 import ClientIntegrationPanel from './ClientIntegrationPanel'
 import { ALL_CLIENT_KEYS, CLIENT_META, getClientState, type IntegrationState } from './clientMeta'
-import AgentModal from './AgentModal'
-import BridgePanel, { type BridgeSettings } from './BridgePanel'
 import SkillsPanel from './SkillsPanel'
 import SettingsPanel from './SettingsPanel'
 import TestLabPanel from './TestLabPanel'
 import ToolsPanel from './ToolsPanel'
-import type { Agent } from './AgentModal'
 
 const APP_VERSION = '0.1.35'
 
@@ -36,17 +33,10 @@ function NavButton({ active, onClick, icon, label, collapsed }: { active: boolea
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<'clients' | 'providers' | 'testlab' | 'tools' | 'skills' | 'agents' | 'settings'>('clients');
+  const [activeTab, setActiveTab] = useState<'clients' | 'providers' | 'testlab' | 'tools' | 'skills' | 'settings'>('clients');
   const [mappings, setMappings] = useState<Record<string, string>>({});
   const [localPath, setLocalPath] = useState("");
-  const [availableModels, setAvailableModels] = useState<Record<string, string[]>>({ openrouter: [], deepseekplatform: [], googleaistudio: [], commandcode: [] });
   const [customProviders, setCustomProviders] = useState<Record<string, any>>({});
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [agentSettings, setAgentSettings] = useState<BridgeSettings | null>(null);
-  const [agentWarnings, setAgentWarnings] = useState<string[]>([]);
-  const [bridgeRunning, setBridgeRunning] = useState(false);
-  const [showAgentModal, setShowAgentModal] = useState(false);
-  const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [quickStatusOpen, setQuickStatusOpen] = useState(true);
   const [clientIntegration, setClientIntegration] = useState<IntegrationState | null>(null);
@@ -71,17 +61,8 @@ function App() {
   };
   const refreshCustomProviders = () => {
     fetchCustomProviders();
-    fetch('/api/available-models').then(r => r.json()).then(d => setAvailableModels(d)).catch(() => {});
   };
   useEffect(() => { fetchCustomProviders(); }, []);
-  const fetchAgents = () => {
-    fetch('/api/agents').then(r => r.json()).then(d => {
-      setAgents(d.agents || []);
-      setAgentSettings(d.settings || null);
-      setAgentWarnings(d.warnings || []);
-    }).catch(() => {});
-  };
-  useEffect(() => { fetchAgents(); }, []);
   const rememberProjectDir = async (path: string) => {
     const trimmed = path.trim();
     if (!trimmed) return;
@@ -109,20 +90,11 @@ function App() {
     } catch (e) { console.error(e); }
   };
 
-  const deleteAgent = async (id: string) => {
-    if (!confirm(`Delete agent "${id}"?`)) return;
-    try {
-      const res = await fetch(`/api/agents/${id}`, { method: 'DELETE' });
-      if (res.ok) fetchAgents();
-    } catch (e) { console.error(e); }
-  };
-
   const clientsIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" /></svg>
   const providersIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M6 3v4m12-4v4M4 7h16v4a8 8 0 01-8 8 8 8 0 01-8-8V7zm8 12v3" /></svg>
   const testlabIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M9.75 3v6.75L4.5 18.75A1.5 1.5 0 005.8 21h12.4a1.5 1.5 0 001.3-2.25l-5.25-9V3M9 3h6M7.5 14.5h9" /></svg>
   const toolsIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z" /></svg>
   const skillsIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
-  const agentsIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z" /></svg>
   const settingsIcon = <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}><path strokeLinecap="round" strokeLinejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 011.37.49l1.296 2.247a1.125 1.125 0 01-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 010 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.954.26 1.43l-1.298 2.247a1.125 1.125 0 01-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.57 6.57 0 01-.22.128c-.331.183-.581.495-.644.869l-.213 1.28c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.02-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 01-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 01-1.369-.49l-1.297-2.247a1.125 1.125 0 01.26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 010-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 01-.26-1.43l1.297-2.247a1.125 1.125 0 011.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.28z" /><path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
 
   return (
@@ -168,10 +140,6 @@ function App() {
                   <span className="w-2 h-2 rounded-full bg-success animate-pulse" />
                   proxy · :8082
                 </div>
-                <div className="inline-flex items-center gap-1.5 text-xs text-text-muted whitespace-nowrap">
-                  <span className={`w-2 h-2 rounded-full ${bridgeRunning ? 'bg-success animate-pulse' : 'bg-text-muted'}`} />
-                  bridge · :{agentSettings?.port ?? 8083}
-                </div>
                 <div className="w-full border-t border-border/70" />
                 {ALL_CLIENT_KEYS.map(key => {
                   const meta = CLIENT_META[key];
@@ -200,9 +168,6 @@ function App() {
             <span title="proxy · :8082" className="flex h-5 w-5 items-center justify-center">
               <span className="h-2 w-2 rounded-full bg-success animate-pulse" />
             </span>
-            <span title={`bridge · :${agentSettings?.port ?? 8083}`} className="flex h-5 w-5 items-center justify-center">
-              <span className={`h-2 w-2 rounded-full ${bridgeRunning ? 'bg-success animate-pulse' : 'bg-text-muted'}`} />
-            </span>
           </div>
         )}
 
@@ -212,7 +177,6 @@ function App() {
           <NavButton active={activeTab === 'testlab'} onClick={() => setActiveTab('testlab')} icon={testlabIcon} label="Test lab" collapsed={!sidebarOpen} />
           <NavButton active={activeTab === 'tools'} onClick={() => setActiveTab('tools')} icon={toolsIcon} label="Tools" collapsed={!sidebarOpen} />
           <NavButton active={activeTab === 'skills'} onClick={() => setActiveTab('skills')} icon={skillsIcon} label="Skills" collapsed={!sidebarOpen} />
-          <NavButton active={activeTab === 'agents'} onClick={() => setActiveTab('agents')} icon={agentsIcon} label="Agents" collapsed={!sidebarOpen} />
           <NavButton active={activeTab === 'settings'} onClick={() => setActiveTab('settings')} icon={settingsIcon} label="Settings" collapsed={!sidebarOpen} />
         </nav>
 
@@ -269,7 +233,7 @@ function App() {
                 <div className="grid w-full max-w-xl grid-cols-2 gap-2.5 xl:w-[480px] xl:max-w-none xl:shrink-0">
                   {[
                     ['Client integration', 'One model pool · Claude + Codex'],
-                    ['Agent bridge', 'Run Claude Code from chat'],
+                    ['Test lab', 'Headless Claude/Codex runs'],
                     ['Skills manager', 'Install and toggle skills'],
                     ['Custom providers', 'Bring your own OpenAI API'],
                   ].map(([title, desc]) => (
@@ -349,88 +313,7 @@ function App() {
                   <button onClick={browseProjectFolder} className="h-9 rounded-full border border-border bg-surface-900 hover:bg-surface-800 text-text-secondary text-sm font-medium px-4 transition-colors">Browse…</button>
                 </div>
               </div>
-              <SkillsPanel projectPath={localPath} onOpenSettings={() => setActiveTab('agents')} />
-            </div>
-          )}
-
-          {/* AGENTS */}
-          {activeTab === 'agents' && (
-            <div className="space-y-6">
-              <div className="border-b border-border pb-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 mb-5">
-                  <div>
-                    <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Agent config</h2>
-                    <p className="text-sm text-text-secondary mt-1.5 max-w-2xl leading-relaxed">
-                      Each agent is a CLI + model + workdir + permission combination. Pick one in Open WebUI with
-                      <code className="font-mono text-xs bg-surface-850 border border-border px-1.5 py-0.5 rounded mx-1">/start &lt;id&gt;</code>,
-                      stop it with <code className="font-mono text-xs bg-surface-850 border border-border px-1.5 py-0.5 rounded">/stop</code>.
-                    </p>
-                  </div>
-                  <button onClick={() => { setEditingAgent(null); setShowAgentModal(true); }} className="rounded-full border border-border bg-surface-850 hover:bg-surface-800 text-text-secondary text-xs font-medium px-4 py-1.5 transition-colors">+ Add agent</button>
-                </div>
-
-                {agentWarnings.length > 0 && (
-                  <div className="text-sm text-danger border-l-2 border-danger pl-3 py-1 mb-4 space-y-1">
-                    {agentWarnings.map((w, i) => <p key={i}>{w}</p>)}
-                  </div>
-                )}
-
-                {agents.length === 0 ? (
-                  <div className="border-y border-dashed border-border py-10 text-center text-sm text-text-muted">
-                    No agents yet. Add one so Open WebUI has something to run.
-                  </div>
-                ) : (
-                  <div className="border-y border-border divide-y divide-border">
-                    {agents.map(a => (
-                      <div key={a.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-surface-800/50 transition-colors">
-                        <span className="inline-flex items-center rounded-full bg-brand-bg border border-brand-border text-brand text-xs font-mono px-3 py-1">{a.id}</span>
-                        {a.id === agentSettings?.default_agent && (
-                          <span className="text-[10px] uppercase tracking-wider text-text-muted border border-border rounded-full px-2 py-0.5">default</span>
-                        )}
-                        <span className="text-xs text-text-secondary font-medium">{a.cli}</span>
-                        <span className="text-xs text-text-muted">{a.model || '(default)'}</span>
-                        <span className="text-xs text-text-muted px-2 py-0.5 rounded-full border border-border" title="Permission mode">{a.permission}</span>
-                        <span className="text-xs text-text-muted px-2 py-0.5 rounded-full border border-border" title="Tool profile">{a.tools}</span>
-                        <span className="text-xs text-text-muted">{a.effort}</span>
-                        <span className="text-xs text-text-muted font-mono truncate max-w-[220px]" title={a.workdir}>{a.workdir}</span>
-                        <div className="ml-auto flex gap-3">
-                          <button onClick={() => { setEditingAgent(a); setShowAgentModal(true); }} className="text-xs text-text-secondary hover:text-brand transition-colors">Edit</button>
-                          <button onClick={() => deleteAgent(a.id)} className="text-xs text-text-muted hover:text-danger transition-colors">Delete</button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="mt-5 border-t border-border pt-4">
-                  <p className="text-[11px] font-medium tracking-widest uppercase text-text-muted mb-1">Permission cheat sheet</p>
-                  <p className="text-xs text-text-muted mb-3 leading-relaxed">
-                    Headless runs never prompt: anything that would ask is denied instead, and the chat shows a red
-                    <span className="text-danger"> Blocked by permissions</span> line. Tools decide which tools exist; permission decides which ones may run.
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
-                    {[
-                      { mode: 'plan', text: 'Read-only. No edits, no shell.' },
-                      { mode: 'edit', text: 'Edits files in the workdir. Shell commands such as rg, find, and git are denied.' },
-                      { mode: 'auto', text: 'A classifier approves ordinary actions, including safe shell commands.' },
-                      { mode: 'ci', text: 'Only pre-approved tools. Add patterns like Bash(rg:*) to allow shell.' },
-                      { mode: 'bypass', text: 'No checks at all. Requires allow_bypass in Bridge settings.' },
-                    ].map(p => (
-                      <div key={p.mode} className="border-l border-border pl-3 py-1">
-                        <code className="text-xs font-mono text-brand">{p.mode}</code>
-                        <p className="text-xs text-text-muted mt-1 leading-relaxed">{p.text}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <BridgePanel
-                settings={agentSettings}
-                agentIds={agents.map(a => a.id)}
-                onSettingsChanged={fetchAgents}
-                onStatusChange={setBridgeRunning}
-              />
+              <SkillsPanel projectPath={localPath} onOpenSettings={() => setActiveTab('settings')} />
             </div>
           )}
 
@@ -443,8 +326,6 @@ function App() {
           )}
 
         </main>
-
-        {showAgentModal && <AgentModal agent={editingAgent} existingIds={agents.map(a => a.id)} allowedRoots={agentSettings?.allowed_roots || []} availableModels={availableModels} onClose={() => setShowAgentModal(false)} onSaved={() => { setShowAgentModal(false); fetchAgents(); }} />}
 
         <footer className="border-t border-border py-5 px-6">
           <div className="flex items-center justify-between gap-2 text-xs text-text-muted">

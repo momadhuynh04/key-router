@@ -6,6 +6,7 @@ Canonical `config.json` layout:
   - `runtime`: stream_mode, rate limit, codex_context_window
   - `image_limits`: enable, max_images, keep_recent, placeholder, max_bytes, routes
   - `notifications`: enabled, sound
+  - `allowed_roots`: workspace safety fence for skills/Test lab/tools
   - `detected`: unified `clients` (`claude`, `codex`) + `ides` detection cache
   - `recent_dirs`: last launch folders
 
@@ -27,6 +28,7 @@ CANONICAL_KEY_ORDER = (
     "runtime",
     "image_limits",
     "notifications",
+    "allowed_roots",
     "detected",
     "recent_dirs",
     "model_mappings",
@@ -188,6 +190,8 @@ def normalize_config(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     data["runtime"] = runtime_settings._coerce(data.get("runtime"))
     data["image_limits"] = image_limits._coerce(data.get("image_limits"))
     data["notifications"] = notifications._coerce(data.get("notifications"))
+    if "allowed_roots" in data:
+        data["allowed_roots"] = _clean_str_list(data.get("allowed_roots"))
     data["recent_dirs"] = _clean_str_list(data.get("recent_dirs"))
 
     ordered = _order_config(data)

@@ -1,4 +1,4 @@
-"""Small cross-platform process helpers shared by the bridge and tools hub."""
+"""Small cross-platform process helpers shared by the Test lab and tools hub."""
 from __future__ import annotations
 
 import os

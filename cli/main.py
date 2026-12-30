@@ -1,3 +1,4 @@
+import os
 import sys
 import uvicorn
 from config.settings import settings
@@ -22,6 +23,11 @@ def _serve():
     except Exception as exc:
         print(f"[!] Config normalization failed: {exc}")
     try:
+        from config.workspace import migrate_legacy_agents_config
+        migrate_legacy_agents_config()
+    except Exception as exc:
+        print(f"[!] Workspace root migration failed: {exc}")
+    try:
         from config.codex_config import codex_configured, sync_codex_model_catalog
         if codex_configured():
             sync_codex_model_catalog()
@@ -32,8 +38,9 @@ def _serve():
         sync_claude_model_display()
     except Exception as exc:
         print(f"[!] Claude Code model label sync failed: {exc}")
+    reload_enabled = os.getenv("KEY_ROUTER_RELOAD", "1").strip().lower() not in ("0", "false", "no", "off")
     print(f"Starting key-router proxy on {settings.host}:{settings.port}")
-    uvicorn.run("proxy.server:app", host=settings.host, port=settings.port, reload=True)
+    uvicorn.run("proxy.server:app", host=settings.host, port=settings.port, reload=reload_enabled)
 
 
 def main():

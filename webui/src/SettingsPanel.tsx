@@ -55,6 +55,7 @@ type SettingsData = {
   runtime: RuntimeSettings
   notifications: NotificationSettings
   image_limits: ImageLimits
+  allowed_roots: string[]
   secrets_path: string
 }
 
@@ -98,6 +99,7 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
   const [baseDrafts, setBaseDrafts] = useState<Record<string, string>>({})
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeSettings | null>(null)
   const [imageDraft, setImageDraft] = useState<ImageLimits | null>(null)
+  const [rootsDraft, setRootsDraft] = useState<string[] | null>(null)
   const [lastRpm, setLastRpm] = useState(40)
   const [rpmText, setRpmText] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -259,6 +261,29 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
     const value = imageDraft ?? data.image_limits
     const ok = await mutate('/api/settings/image-limits', 'PUT', value, 'Image limits saved. Applied on the next request.')
     if (ok) setImageDraft(null)
+  }
+
+  const saveAllowedRoots = async () => {
+    if (!data) return
+    const value = (rootsDraft ?? data.allowed_roots ?? []).map(root => root.trim()).filter(Boolean)
+    const ok = await mutate('/api/settings/allowed-roots', 'PUT', { allowed_roots: value }, 'Allowed roots saved. Applied immediately.')
+    if (ok) setRootsDraft(null)
+  }
+
+  const browseAllowedRoot = async (index: number) => {
+    if (!data) return
+    const current = rootsDraft ?? data.allowed_roots ?? []
+    try {
+      const res = await fetch('/api/browse-folder')
+      const payload = await res.json()
+      if (payload.path) {
+        const next = [...current]
+        next[index] = payload.path
+        setRootsDraft(next)
+      }
+    } catch (e: any) {
+      setError(e?.message || String(e))
+    }
   }
 
   const setRpm = (value: number) => {
@@ -551,6 +576,69 @@ export default function SettingsPanel({ onOpenProviders, onKeysChanged }: {
             <button
               onClick={saveRuntime}
               disabled={busy !== null || !runtimeDraft}
+              className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="border-b border-border pb-6">
+        <div className="mb-4">
+          <h2 className="text-[13px] font-semibold tracking-widest uppercase text-text-secondary">Allowed roots</h2>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-text-secondary">
+            Workspace safety fence shared by project-level Skills, the Test lab and personal tools. Project and
+            workdir paths must resolve inside one of these folders (symlinks are followed).
+          </p>
+        </div>
+        <div className="space-y-3 border-y border-border py-3">
+          {(rootsDraft ?? data.allowed_roots ?? []).length === 0 && (
+            <p className="text-xs text-text-muted">No allowed roots yet — add at least one folder to enable project skills and Test lab runs.</p>
+          )}
+          {(rootsDraft ?? data.allowed_roots ?? []).map((root, index) => (
+            <div key={index} className="flex flex-wrap items-center gap-2">
+              <input
+                value={root}
+                onChange={e => {
+                  const current = [...(rootsDraft ?? data.allowed_roots ?? [])]
+                  current[index] = e.target.value
+                  setRootsDraft(current)
+                }}
+                placeholder="/absolute/path/to/projects"
+                className={`${inputCls} min-w-[240px] flex-1`}
+              />
+              <button
+                type="button"
+                onClick={() => browseAllowedRoot(index)}
+                className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-800"
+              >
+                Browse…
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const current = [...(rootsDraft ?? data.allowed_roots ?? [])]
+                  current.splice(index, 1)
+                  setRootsDraft(current)
+                }}
+                className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-muted transition-colors hover:text-danger"
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setRootsDraft([...(rootsDraft ?? data.allowed_roots ?? []), ''])}
+              className="h-9 rounded-full border border-border bg-surface-900 px-4 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-800"
+            >
+              + Add root
+            </button>
+            <button
+              onClick={saveAllowedRoots}
+              disabled={busy !== null}
               className="h-9 rounded-full bg-brand px-4 text-xs font-medium text-white transition-colors hover:bg-brand-muted disabled:cursor-not-allowed disabled:opacity-40"
             >
               Save

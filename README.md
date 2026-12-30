@@ -3,7 +3,7 @@
 Local FastAPI proxy that lets Claude Code and Codex use OpenRouter, DeepSeek, Google AI Studio,
 Command Code, or any OpenAI/Anthropic-compatible API — with full tool fidelity, thinking mode and
 streaming. A React + Tailwind dashboard manages client model exposure, providers, test runs,
-client integrations, agents, tools and skills.
+client integrations, tools and skills.
 
 **Docs:** [Architecture](ARCHITECTURE.md) · [CHANGELOG](CHANGELOG.md) · [Agent guide](AGENTS.md) · [License](LICENSE)
 
@@ -23,7 +23,7 @@ client integrations, agents, tools and skills.
   built-in web search backend.
 - **Notifications**: finish chime only for real agent turns ending without a tool call; ignores
   classifiers, side queries, helpers and compactions. Upload custom sounds in Settings.
-- **Custom providers, Test lab, Tools hub, Agent bridge (Open WebUI), Skills manager**.
+- **Custom providers, Test lab, Tools hub, Skills manager, Docker packaging and an E2E suite**.
 - **Cross-platform**: Linux / macOS / Windows; `start` / `dev` scripts handle venv, terminal and paths.
 
 ## Requirements
@@ -63,6 +63,20 @@ cd webui && npm install && npm run build && cd ..
 The script activates the venv, runs `python -m cli.main`, waits for `:8082`, and opens the browser.
 It works from any working directory. Manual alternatives:
 `uvicorn proxy.server:app --host 127.0.0.1 --port 8082` or `python -m cli serve`.
+
+**Docker (alternative, one command):**
+
+```bash
+cp secrets.example.json secrets.json   # then add provider keys in the dashboard or edit it
+docker compose up -d --build
+```
+
+Compose publishes only `127.0.0.1:8082`, sets `HOST=0.0.0.0` inside the container, and bind-mounts
+`config.json`, `secrets.json` and `.key-router/` so settings, keys, logs and tool data survive
+container recreation. Image contains the built WebUI; no host Python/Node needed.
+The proxy has no authentication — do not expose the port beyond localhost unless you put your own
+auth/reverse proxy in front. Personal tools spawn inside the container and are not reachable from
+the host.
 
 **Development** (hot-reload backend :8082 + Vite :5173): `./dev.sh` or `dev.bat`.
 
@@ -112,7 +126,7 @@ generated `~/.codex/key-router-models.json` catalog plus `model_catalog_json` in
 **Sync** rewrites the configured files; each row has its own **Remove** action and **Remove
 key-router** restores all connected clients to their own accounts/config.
 
-Legacy family aliases (`claude`, `codex`) remain available for bridge agents and old configs.
+Legacy family aliases (`claude`, `codex`) remain available for old configs.
 
 ### 3. Custom providers
 
@@ -145,8 +159,8 @@ finishes with no tool call.
 
 ### 6. Test lab
 
-**Test lab** runs one headless agent turn (Claude Code or Codex) inside an
-`agents.json::allowed_roots` folder, optionally with an image. Scenarios:
+**Test lab** runs one headless agent turn (Claude Code or Codex) inside a folder configured in
+**Settings → Allowed roots**, optionally with an image. Scenarios:
 
 - `quick-check`: image understanding, HTML/Markdown artifacts, OS/languages, shell command budget.
 - `image-pruning`: reads image limits and reports pruning results.
@@ -163,38 +177,14 @@ iframe inside the dashboard. Credentials are entered in the tool's own Settings,
 
 Bundled sample: `tools/git-tool/` (branches, PRs/issues, commit/push workflow, discussions, repo discovery).
 
-### 8. Agent bridge (Open WebUI)
-
-`agent-bridge` is a separate `:8083` service that runs Claude Code as a real agent from a chat UI:
-
-1. **Agents → Start bridge**.
-2. Add an agent (CLI, model, workdir, permission, effort, tools). `workdir` must be inside
-   `allowed_roots`.
-3. Open WebUI: **Settings → Connections → OpenAI API**, URL `http://127.0.0.1:8083/v1`, key = the
-   dashboard token.
-4. Set `ENABLE_FORWARD_USER_INFO_HEADERS=True` before starting Open WebUI so chats get separate sessions.
-
-Open WebUI sees only the `key-router-agents` model. In-chat commands:
-
-| Command | Effect |
-| --- | --- |
-| `/agents` | List configured agents |
-| `/start <id>` | Bind an agent to the chat and start a session |
-| `/call <id> <prompt>` | Run a one-off sub-agent without changing the binding |
-| `/stop` | Stop the running turn and unbind |
-
-Permissions: `plan` (read-only), `edit` (edits inside workdir), `auto`, `ci`, `bypass` (only when
-`allow_bypass` is on). Headless runs have no interactive prompt: anything needing approval is denied
-and the reason is shown in chat.
-
-### 9. Skills
+### 8. Skills
 
 Open the **Skills** tab: pick a project folder (with recent-folder shortcuts) for project-level
 skills, or leave it blank for global skills. Choose Claude Code/Codex, Global/Project, and the
 Installed/Browse tab. Install uses `npx skills@1.7.0 --copy`; toggling moves a skill to
 `.disabled/`. Project scope is fenced by `allowed_roots`. Marketplace installs need Node 22.20+.
 
-### 10. IDE integrations
+### 9. IDE integrations
 
 VS Code, VSCodium and Cursor live in **Client integration → Connect clients** alongside Claude Code
 and Codex. Connect writes only `claudeCode.disableLoginPrompt` (Claude Code extension sign-in prompt override)
@@ -208,8 +198,8 @@ settings untouched. The legacy Agent launcher (terminal/IDE/Git-repo launching) 
 | --- | --- |
 | `.env` | `HOST` / `PORT` (default `127.0.0.1` / `8082`) |
 | `secrets.json` | API keys, custom keys, base URL overrides, `tool_keys` (gitignored, `0600`) |
-| `config.json` | shared `client_models` (`default_model`, `selected`), legacy `model_mappings`, `custom_providers`, `runtime`, `image_limits`, `notifications` |
-| `agents.json` | Agent bridge config and `allowed_roots` (gitignored; template `agents.example.json`) |
+| `config.json` | shared `client_models` (`default_model`, `selected`), `custom_providers`, `runtime`, `image_limits`, `notifications`, `allowed_roots` (workspace safety fence), `detected`, `recent_dirs` |
+| `secrets.example.json` | Empty template for `secrets.json` when using Docker |
 
 Architecture, module map, request flows and invariants: [ARCHITECTURE.md](ARCHITECTURE.md).
 Coding-agent workflow and test requirements: [AGENTS.md](AGENTS.md).
@@ -218,8 +208,13 @@ Coding-agent workflow and test requirements: [AGENTS.md](AGENTS.md).
 
 ```bash
 python -m pytest test/ -v
+npm run e2e                      # Node E2E suite against fake OpenAI + Anthropic upstreams
 cd webui && npm run build && npm run lint
 ```
+
+The legacy Agent bridge (`bridge/`, `:8083`, `agents.json`, Agents tab) was retired; the Test lab
+now uses `proxy/testlab_runner.py`, and the workspace fence lives in `config.json::allowed_roots`
+(migrated from an existing `agents.json` on startup).
 
 Adding a provider in code: see [provider/CUSTOM_PROVIDER_GUIDE.md](provider/CUSTOM_PROVIDER_GUIDE.md).
 

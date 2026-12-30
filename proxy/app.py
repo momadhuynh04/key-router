@@ -19,7 +19,6 @@ def create_app() -> FastAPI:
     from proxy.routers.openai import router as openai_router
     from proxy.routers.responses import router as responses_router
     from proxy.routers.management import router as management_router
-    from proxy.routers.agents import router as agents_router
     from proxy.routers.skills import router as skills_router
     from proxy.routers.settings import router as settings_router
     from proxy.routers.testlab import router as testlab_router
@@ -29,7 +28,6 @@ def create_app() -> FastAPI:
     app.include_router(openai_router)
     app.include_router(responses_router)
     app.include_router(management_router)
-    app.include_router(agents_router)
     app.include_router(skills_router)
     app.include_router(settings_router)
     app.include_router(testlab_router)

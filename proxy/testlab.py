@@ -1,8 +1,7 @@
 """Headless Test lab: run Claude Code or Codex once and verify the result.
 
-This lives in the proxy on purpose: the dashboard is already served here, and a
-test run does not need the agent-bridge. It reuses the bridge's process runner and
-argv builders so process-group cleanup, timeouts and CLI flags stay in one place.
+Process spawning, argv builders and Claude JSONL parsing live in
+`proxy.testlab_runner`; workdirs are fenced by `config.workspace`.
 """
 from __future__ import annotations
 
@@ -19,12 +18,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from bridge import config as bridge_config
-from bridge import registry as bridge_registry
-from bridge import runner as bridge_runner
-from bridge import sse as bridge_sse
 from proxy import image_context
-from config import image_limits
+from proxy import testlab_runner as runner
+from config import image_limits, workspace
 
 SCENARIO_ID = "quick-check"
 SCENARIO_IMAGE_PRUNING = "image-pruning"
@@ -215,22 +211,8 @@ def _check(check_id: str, label: str, status: str, detail: str) -> Dict[str, Any
     return {"id": check_id, "label": label, "status": status, "detail": detail}
 
 
-def _validate_workdir(raw: str, cfg: bridge_config.BridgeConfig) -> Path:
-    if not raw or not raw.strip():
-        raise ValueError("workdir is required")
-    agent = bridge_config.AgentSpec(
-        id="testlab",
-        cli="claude",
-        workdir=raw.strip(),
-        permission="ci",
-    )
-    try:
-        resolved = bridge_config.resolve_workdir(agent, cfg)
-    except bridge_config.AgentConfigError as exc:
-        raise ValueError(str(exc)) from exc
-    if not resolved.is_dir():
-        raise ValueError(f"workdir is not a directory: {resolved}")
-    return resolved
+def _validate_workdir(raw: str, _cfg: runner.RunnerConfig | None = None) -> Path:
+    return workspace.resolve_fenced_path(raw, label="workdir", require_dir=True)
 
 
 def _decode_image(media_type: str, data_base64: str, run_dir: Path):
@@ -272,7 +254,7 @@ def _upsert_shell_step(run: TestRun, item_id: str, step: Dict[str, Any]) -> None
     run.steps.append(step)
 
 
-def _refresh_claude(run: TestRun, state: bridge_sse.TurnState) -> None:
+def _refresh_claude(run: TestRun, state: runner.TurnState) -> None:
     run.session_id = state.session_id or run.session_id
     run.cost_usd = state.cost_usd
     run.duration_ms = state.duration_ms
@@ -533,22 +515,25 @@ def _collect_artifacts(run: TestRun) -> tuple[List[Dict[str, Any]], List[Dict[st
 
 async def _execute(
     run: TestRun,
-    cfg: bridge_config.BridgeConfig,
+    cfg: runner.RunnerConfig,
     argv: List[str],
     cwd: Path,
     stdin_payload: str,
 ) -> None:
     global ACTIVE_RUN_ID
-    run_cfg = cfg.model_copy(update={"turn_timeout_sec": run.timeout_sec})
-    claude_state = bridge_sse.TurnState() if run.cli == "claude" else None
+    run_cfg = runner.RunnerConfig(
+        key_router_url=cfg.key_router_url,
+        turn_timeout_sec=run.timeout_sec,
+    )
+    claude_state = runner.TurnState() if run.cli == "claude" else None
     codex_state = _CodexState() if run.cli == "codex" else None
     prune_start = _prune_snapshot() if run.scenario == SCENARIO_IMAGE_PRUNING else {}
     try:
-        async for event in bridge_runner.run_cli(
-            run_cfg, argv, cwd, stdin_payload, run.id, "testlab", bridge_runner.TURNS
+        async for event in runner.run_cli(
+            run_cfg, argv, cwd, stdin_payload, run.id, "testlab", runner.TURNS
         ):
             if claude_state is not None:
-                pieces = bridge_sse.feed(event, claude_state)
+                pieces = runner.feed(event, claude_state)
                 if pieces:
                     run.transcript += "".join(pieces)
                 _refresh_claude(run, claude_state)
@@ -609,7 +594,7 @@ def start_run(
     if scenario not in SCENARIO_IDS:
         raise ValueError(f"scenario must be one of {', '.join(SCENARIO_IDS)}")
 
-    cfg = bridge_config.ensure_config()
+    cfg = runner.RunnerConfig()
     resolved = _validate_workdir(workdir, cfg)
     timeout = int(timeout_sec or DEFAULT_TIMEOUT_SEC)
     timeout = max(30, min(timeout, MAX_TIMEOUT_SEC))
@@ -646,25 +631,16 @@ def start_run(
 
     prompt = build_prompt(run_id, has_image, scenario)
     if cli == "claude":
-        stdin_payload = bridge_registry.claude_stdin(prompt, [image_block] if image_block else [])
+        stdin_payload = runner.claude_stdin(prompt, [image_block] if image_block else [])
         stream_input = has_image
     else:
         stdin_payload = prompt
         stream_input = False
 
-    agent = bridge_config.AgentSpec(
-        id="testlab",
+    argv, cwd = runner.build_invocation(
         cli=cli,
         model=(model or "").strip(),
-        workdir=str(resolved),
-        permission="ci",
-        effort="high",
-        tools="full",
-        allowed_tools=["Bash", "Read", "Write", "Edit", "Glob", "Grep"],
-    )
-    argv, cwd = bridge_registry.build_invocation(
-        agent,
-        cfg,
+        workdir=resolved,
         stream_input=stream_input,
         image_paths=[str(image_path)] if (image_path and cli == "codex") else None,
     )
@@ -719,7 +695,7 @@ def stop_run(run_id: str) -> Optional[TestRun]:
     run = RUNS.get(run_id)
     if run is None:
         return None
-    bridge_runner.TURNS.kill(run_id)
+    runner.TURNS.kill(run_id)
     task = TASKS.get(run_id)
     if task is not None and not task.done():
         task.cancel()
@@ -730,7 +706,6 @@ def stop_run(run_id: str) -> Optional[TestRun]:
 
 
 def meta() -> Dict[str, Any]:
-    cfg = bridge_config.ensure_config()
     return {
         "scenarios": scenario_catalog(),
         "scenario": next(item for item in scenario_catalog() if item["id"] == SCENARIO_ID),
@@ -738,7 +713,7 @@ def meta() -> Dict[str, Any]:
             {"id": "claude", "label": "Claude Code", "available": cli_available("claude")},
             {"id": "codex", "label": "Codex", "available": cli_available("codex")},
         ],
-        "allowed_roots": cfg.allowed_roots,
+        "allowed_roots": workspace.get_allowed_roots(),
         "default_timeout_sec": DEFAULT_TIMEOUT_SEC,
         "languages": detect_languages(),
         "html_name": HTML_NAME,

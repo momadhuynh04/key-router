@@ -63,6 +63,12 @@
     "enabled": true,
     "sound": "sao-lai-khong-nhi-dmm.mp3"
   },
+  "allowed_roots": [
+    "/mnt/Data/ProjectStorage",
+    "/mnt/Data/ptit",
+    "/mnt/Data/rikkei",
+    "/mnt/Data/testFolder"
+  ],
   "detected": {
     "clients": {
       "claude": {

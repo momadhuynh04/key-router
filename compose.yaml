@@ -1,0 +1,22 @@
+services:
+  key-router:
+    build: .
+    image: key-router:local
+    container_name: key-router
+    ports:
+      - "127.0.0.1:8082:8082"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8082"
+      KEY_ROUTER_RELOAD: "0"
+    restart: unless-stopped
+    volumes:
+      - ./config.json:/app/config.json
+      - ./secrets.json:/app/secrets.json
+      - ./.key-router:/app/.key-router
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

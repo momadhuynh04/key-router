@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from config import notifications
+from config import notifications, workspace
 from config import secrets as secrets_store
 from config import runtime_settings, image_limits
 from config.codex_config import (
@@ -68,6 +68,10 @@ class NotificationValue(BaseModel):
     sound: str = "default"
 
 
+class AllowedRootsValue(BaseModel):
+    allowed_roots: list[str] = []
+
+
 class NotificationTestValue(BaseModel):
     sound: Optional[str] = None
 
@@ -119,6 +123,7 @@ def _settings_dto() -> Dict[str, Any]:
         "runtime": runtime_settings.get_runtime(),
         "notifications": notifications.get_settings(),
         "image_limits": image_limits.get_limits(),
+        "allowed_roots": workspace.resolved_allowed_roots(),
         "integrations": {
             "claude_code": {"configured": claude_code_configured()},
             "codex": {"configured": codex_configured()},
@@ -270,6 +275,29 @@ async def set_image_limits(body: ImageLimitValue):
         if body.max_bytes is not None:
             patch["max_bytes"] = body.max_bytes
         image_limits.set_limits(patch)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _settings_dto()
+
+
+@router.get("/api/allowed-roots")
+async def get_allowed_roots():
+    return {"allowed_roots": workspace.resolved_allowed_roots()}
+
+
+@router.put("/api/allowed-roots")
+async def put_allowed_roots(body: AllowedRootsValue):
+    try:
+        workspace.set_allowed_roots(body.allowed_roots)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"allowed_roots": workspace.resolved_allowed_roots()}
+
+
+@router.put("/api/settings/allowed-roots")
+async def set_allowed_roots_setting(body: AllowedRootsValue):
+    try:
+        workspace.set_allowed_roots(body.allowed_roots)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return _settings_dto()

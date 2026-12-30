@@ -36,13 +36,13 @@ def env(tmp_path, monkeypatch):
     home.mkdir()
     project = tmp_path / "proj"
     project.mkdir()
-    agents_file = tmp_path / "agents.json"
-    agents_file.write_text(
-        json.dumps({"token": "t", "allowed_roots": [str(tmp_path)]}),
+    workspace_file = tmp_path / "workspace.json"
+    workspace_file.write_text(
+        json.dumps({"allowed_roots": [str(tmp_path)]}),
         encoding="utf-8",
     )
 
-    monkeypatch.setattr("bridge.config.AGENTS_PATH", agents_file)
+    monkeypatch.setattr("config.workspace._get_config_path", lambda: str(workspace_file))
     monkeypatch.setattr("config.skills.get_home", lambda: home)
     monkeypatch.setattr("config.skills.environment", lambda home=None: fake_environment())
     return {"tmp_path": tmp_path, "home": home, "project": project}
@@ -92,13 +92,13 @@ def test_project_outside_roots_declares_fence(client, env):
     assert data["project"]["reason"] == "outside_roots"
     assert data["project"]["allowed_roots"] == [str(env["tmp_path"].resolve())]
     assert "outside allowed_roots" in data["project"]["error"]
-    assert "Bridge settings" in data["project"]["error"]
+    assert "Settings → Allowed roots" in data["project"]["error"]
 
 
 def test_project_without_allowed_roots_declares_fence(client, env, monkeypatch):
-    agents = env["tmp_path"] / "empty-agents.json"
-    agents.write_text(json.dumps({"token": "t", "allowed_roots": []}), encoding="utf-8")
-    monkeypatch.setattr("bridge.config.AGENTS_PATH", agents)
+    workspace_file = env["tmp_path"] / "empty-workspace.json"
+    workspace_file.write_text(json.dumps({"allowed_roots": []}), encoding="utf-8")
+    monkeypatch.setattr("config.workspace._get_config_path", lambda: str(workspace_file))
 
     resp = client.get("/api/skills", params={"project": str(env["project"])})
     assert resp.status_code == 200
@@ -107,7 +107,7 @@ def test_project_without_allowed_roots_declares_fence(client, env, monkeypatch):
     assert data["project"]["reason"] == "no_roots"
     assert data["project"]["allowed_roots"] == []
     assert "allowed_roots is empty" in data["project"]["error"]
-    assert "Bridge settings" in data["project"]["error"]
+    assert "Settings → Allowed roots" in data["project"]["error"]
 
 
 # ------------------------------------------------------------- marketplace

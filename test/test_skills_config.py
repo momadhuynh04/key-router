@@ -19,9 +19,9 @@ def write_skill(root: Path, slug: str, name: str = "", description: str = "desc"
 
 @pytest.fixture
 def allowed(tmp_path, monkeypatch):
-    agents = tmp_path / "agents.json"
-    agents.write_text(json.dumps({"token": "t", "allowed_roots": [str(tmp_path)]}), encoding="utf-8")
-    monkeypatch.setattr("bridge.config.AGENTS_PATH", agents)
+    workspace_file = tmp_path / "workspace.json"
+    workspace_file.write_text(json.dumps({"allowed_roots": [str(tmp_path)]}), encoding="utf-8")
+    monkeypatch.setattr("config.workspace._get_config_path", lambda: str(workspace_file))
     return tmp_path
 
 
@@ -193,19 +193,18 @@ def test_project_path_error_lists_roots_and_fix(allowed):
         skills.resolve_project_path(str(outside))
     message = str(exc.value)
     assert str(allowed.resolve()) in message
-    assert "Agents" in message
-    assert "Bridge settings" in message
+    assert "Settings → Allowed roots" in message
 
 
 def test_project_path_requires_roots(allowed, monkeypatch):
-    agents = allowed / "empty-agents.json"
-    agents.write_text(json.dumps({"token": "t", "allowed_roots": []}), encoding="utf-8")
-    monkeypatch.setattr("bridge.config.AGENTS_PATH", agents)
+    workspace_file = allowed / "empty-workspace.json"
+    workspace_file.write_text(json.dumps({"allowed_roots": []}), encoding="utf-8")
+    monkeypatch.setattr("config.workspace._get_config_path", lambda: str(workspace_file))
     project = allowed / "proj"
     project.mkdir()
     with pytest.raises(ValueError, match="allowed_roots is empty") as exc:
         skills.resolve_project_path(str(project))
-    assert "Bridge settings" in str(exc.value)
+    assert "Settings → Allowed roots" in str(exc.value)
 
 
 def test_parse_source_and_skill(tmp_path):

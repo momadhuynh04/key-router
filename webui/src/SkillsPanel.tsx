@@ -431,7 +431,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
               {(data.project.reason === 'outside_roots' || data.project.reason === 'no_roots') && (
                 <>
                   <p className="mt-3">
-                    <b>To enable project skills:</b> open <b>Agents → Bridge settings → Safety fence → Allowed roots</b>,
+                    <b>To enable project skills:</b> open <b>Settings → Allowed roots</b>,
                     add this folder (or a parent folder), then <b>Save settings</b> and press <b>Refresh</b> here.
                     Global skills keep working either way.
                   </p>
@@ -440,7 +440,7 @@ export default function SkillsPanel({ projectPath = '', onOpenSettings }: { proj
                       onClick={onOpenSettings}
                       className="mt-3 h-8 rounded-full border border-accent-border bg-surface-900 hover:bg-surface-800 text-accent text-xs font-medium px-4 transition-colors"
                     >
-                      Open Bridge settings
+                      Open Settings
                     </button>
                   )}
                 </>

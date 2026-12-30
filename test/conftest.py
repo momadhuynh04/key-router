@@ -51,3 +51,25 @@ def isolate_runtime_settings(tmp_path, monkeypatch):
     ui_config.write_text("{}", encoding="utf-8")
     monkeypatch.setattr("proxy.server_helpers._get_config_path", lambda: str(ui_config))
     monkeypatch.setattr("config.recent_dirs._get_config_path", lambda: str(ui_config))
+
+
+@pytest.fixture(autouse=True)
+def isolate_workspace_config(tmp_path, monkeypatch):
+    """Keep workspace allowed_roots isolated from the developer's config/agents.json."""
+    from config import workspace
+
+    workspace_config = tmp_path / "workspace-config.json"
+    workspace_config.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(workspace, "_get_config_path", lambda: str(workspace_config))
+    monkeypatch.setattr(workspace, "_legacy_agents_path", lambda: str(tmp_path / "no-agents.json"))
+
+
+@pytest.fixture(autouse=True)
+def pin_platform_system(monkeypatch):
+    """Pin platform.system() so a Windows/Linux difference cannot silently break a test.
+
+    Tests that need the Windows branch should monkeypatch platform.system themselves.
+    """
+    import platform
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")

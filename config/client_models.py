@@ -2,7 +2,7 @@
 
 One shared default model and one shared list of direct `provider/model` ids are
 exposed to both Claude Code and Codex. Saving also keeps legacy `model_mappings`
-family routes in sync so bridge agents and old aliases keep working.
+family routes in sync so old aliases keep working.
 """
 
 import json

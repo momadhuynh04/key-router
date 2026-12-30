@@ -16,20 +16,19 @@ providers (OpenRouter, DeepSeek, Google AI Studio, or any OpenAI/Anthropic-compa
 
 - **Claude Code** (CLI + VS Code/Cursor/VSCodium extension) — Anthropic Messages ingress.
 - **Codex CLI** — OpenAI Responses ingress (and Chat Completions as a fallback).
-- **Open WebUI / any OpenAI client** — through the separate **agent-bridge** service,
-  which exposes exactly one model, `key-router-agents`, and runs Claude Code as a real agent.
+- **OpenAI-compatible clients** — `/v1/chat/completions` and `GET /v1/models`.
 
-A React + Tailwind dashboard (`webui/`) manages routes, providers, IDE launching, the bridge
-and skills.
+A React + Tailwind dashboard (`webui/`) manages client integration, providers, Test lab, personal
+tools, skills and settings. The legacy Agent bridge (`bridge/`, `:8083`, `agents.json`) was retired
+in 0.1.35.
 
 | Service | Default URL | Entry point | Started by |
 | ------- | ----------- | ----------- | ---------- |
-| Proxy + dashboard | `http://127.0.0.1:8082` | `proxy/server.py` (`app = create_app()`) | `start.sh` / `start.bat` / `python -m cli.main` |
-| Agent bridge | `http://127.0.0.1:8083/v1` | `bridge/__main__.py` (`python -m bridge`) | Dashboard → Agents → Start bridge |
+| Proxy + dashboard | `http://127.0.0.1:8082` | `proxy/server.py` (`app = create_app()`) | `start.sh` / `start.bat` / `python -m cli.main` / `docker compose up` |
 | Vite dev server | `http://localhost:5173` | `webui/` | `dev.sh` / `dev.bat` |
 
-The proxy data path performs **no authentication and spawns nothing**. Only the bridge
-spawns CLI processes, and only for configured agents inside `allowed_roots`.
+The proxy data path performs **no authentication and spawns nothing**. CLI processes are spawned
+only by explicit Test lab runs and personal tools, fenced by `config.json::allowed_roots`.
 
 ---
 
@@ -49,14 +48,15 @@ python -m cli.main                  # same as start.sh
 python -m cli serve                 # typer subcommand
 uvicorn proxy.server:app --host 127.0.0.1 --port 8082
 
-# Bridge (usually started from the dashboard)
-python -m bridge                    # listens on agents.json port (8083)
-
-# Tests — always run the full suite
+# Tests — always run the full suite + E2E
 python -m pytest test/ -v
+npm run e2e                         # Node E2E against fake OpenAI + Anthropic upstreams
+
+# Docker alternative
+docker compose up -d --build        # 127.0.0.1:8082 only
 
 # Frontend
-cd webui && npm install
+cd webui && npm ci
 npm run dev                         # Vite
 npm run build                       # tsc -b && vite build  -> webui/dist (served by the proxy)
 npm run lint                        # oxlint
@@ -109,20 +109,18 @@ and `SSEEvent`s; the ingress then converts back to OpenAI Chat or Responses.
 Provider classes declare `supports_anthropic` / `supports_openai`; `OpenAIBaseProvider`
 implements the full translation (tools, images, thinking, SSE).
 
-### Agent bridge (separate service)
+### Test lab (headless CLI inside the proxy)
 
 ```
-Open WebUI → POST :8083/v1/chat/completions
-  → bridge/directives.py parses /start /stop /call /agents
-  → bridge/app.py resolves the bound agent + session
-  → bridge/registry.py builds argv        (all CLI flag knowledge lives here)
-  → bridge/runner.py spawns `claude -p --output-format stream-json` (prompt via stdin)
-  → bridge/sse.py turns JSONL events into markdown + OpenAI SSE chunks
-  → bridge/sessions.py persists binding/session id in bridge/state.json
+POST /api/testlab/runs → proxy/testlab.py validates workdir against config.json::allowed_roots
+  → proxy/testlab_runner.py builds argv + spawns `claude -p --output-format stream-json`
+    (or `codex exec --json`) in a new process group with prompt via stdin
+  → JSONL events parsed into steps/checks/artifacts under <workdir>/.key-router-testlab/<run-id>/
+  → process tree killed on stop/timeout
 ```
 
-The bridge has **no code-level dependency on `proxy/` or `config/`** (it can be split into
-its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally on purpose.
+The workspace safety fence lives in `config/workspace.py` (`config.json::allowed_roots`) and is
+shared by Skills, Test lab and personal tools.
 
 ---
 
@@ -139,17 +137,17 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `routers/openai.py` | `/v1/chat/completions` and `GET /v1/models` (OpenAI-compatible clients). |
 | `routers/responses.py` | `/v1/responses` — Codex native. Unwraps `tools` / `additional_tools` / `namespace` / `custom:exec` and runs agentic retry. |
 | `routers/management.py` | Dashboard API: `/api/models`, `available-models`, client integration (Claude Code, Codex, VS Code/VSCodium/Cursor status + connect/sync), detection endpoints, custom-provider CRUD, recent dirs (`GET`/`POST`), folder picker. Legacy launch endpoints were removed. |
-| `routers/agents.py` | Dashboard API for `agents.json` plus bridge process lifecycle (`/api/bridge/start|stop|status|logs`, PID file). |
 | `routers/skills.py` | `/api/skills*` — list, marketplace search, install, toggle, delete, preview. |
-| `routers/settings.py` | `/api/settings*` — key list/save/delete (built-in + custom), built-in base URLs. Responses only carry masked previews. |
+| `routers/settings.py` | `/api/settings*` — keys, base URLs, runtime, notifications, image limits, `allowed_roots`; `/api/allowed-roots` for tools; responses only carry masked previews. |
 | `routers/testlab.py` | `/api/testlab*` — headless Claude Code/Codex runs: start, poll, stop, meta. |
-| `testlab.py` | Test-run domain: scenario prompt, run registry, Claude/Codex JSONL parsing, artifact + check building. Reuses `bridge.runner`/`registry`/`sse`; needs no bridge process. |
+| `testlab.py` | Test-run domain: scenario prompt, run registry, artifact + check building. |
+| `testlab_runner.py` | Headless CLI argv/spawn/cleanup (process-group kill, timeout, 64 MiB line limit) and Claude JSONL parser for Test lab. |
 | `routers/tools.py` | `/api/tools*` — personal tools: list, install/reinstall, setup, start/stop/restart, logs, uninstall, tool credentials (masked). |
 | `tools_hub.py` | Tool domain: GitHub tarball install (safe extract), loopback port allocation, process spawn/stop with session token, `tool.json` env mapping. |
 | `process_utils.py` | Shared `kill_tree`, zombie-aware `pid_alive`, `reap`, detached `spawn_kwargs`, `tail_file`. |
 | `openai_ingress.py` | OpenAI Chat ↔ Anthropic translation, including image parts and OpenAI SSE chunks. |
 | `responses_ingress.py` | Responses ↔ Anthropic translation, typed Responses SSE, thinking ↔ `reasoning` items, tool unwrapping (custom tools, namespaces, alias round-trip), text-imitating-tool-call rescue, narration/garbled detection, `response.incomplete` on truncation. **Large, central file — touch carefully.** |
-| `server_helpers.py` | IDE definitions/detection, safe JSON merge of `~/.claude/settings.json` (managed `modelPicker` rows + default `model`, no `ANTHROPIC_MODEL`) and IDE settings, terminal/IDE launching. |
+| `server_helpers.py` | Client/IDE detection (`client_installed`, `ide_installed`), safe JSON merge of `~/.claude/settings.json` (managed `modelPicker` + default `model`, no `ANTHROPIC_MODEL`) and IDE `disableLoginPrompt` settings. |
 | `errors.py` | Anthropic/OpenAI/Responses error shapes, shared context-length marker detection, upstream error normalization (`ErrorInfo`, `extract_upstream_error`, `responses_failed_payload`). |
 | `context_shrink.py` | Pairing-safe escalating shrink of the internal `AnthropicRequest` after a context error (old images → oversized `tool_result` text → oldest turn groups). |
 | `context_recovery.py` | Router-level retry wrappers (`call_with_context_recovery`, `stream_with_context_recovery`) used by every ingress/provider on context-length errors. |
@@ -180,7 +178,7 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `image_limits.py` | `config.json::image_limits`: enable, `max_images`, `keep_recent`, `placeholder`, per-route overrides. Read per request. |
 | `secrets.py` | `secrets.json` store: built-in/custom API keys, built-in base URL overrides (defaults hardcoded) and `tool_keys` for personal tools; masked previews, atomic `0600` writes. Sole key source; read per provider instantiation for hot reload. |
 | `tools.py` | Personal-tool registry: `.key-router/tools.json` (tracked catalog/source) + `.key-router/runtime.json` (gitignored pid/token/port), install/manifest validation (`tool.json`), tool/log paths. Installed code lives in the repo's `tools/<id>/` root (gitignored). |
-| `model_map.py` | `ModelMapper` singleton. Exact match → tier keyword → family fallback (`claude`, `codex`) → error. Consolidates legacy `opus`/`sonnet`/`haiku` into `claude` and rewrites `config.json` on load. Kept in sync with `client_models` defaults for legacy aliases/bridge agents. |
+| `model_map.py` | `ModelMapper` singleton. Exact match → tier keyword → family fallback (`claude`, `codex`) → error. Keeps legacy tier consolidation and stays in sync with `client_models` defaults for old aliases. |
 | `client_models.py` | `config.json::client_models`: one shared `default_model` + `selected` direct `provider/model` list for both clients (legacy per-client configs migrate on read); updates legacy `model_mappings` family routes on save. |
 | `available_models.py` | Cached provider model lists for `/api/available-models` (`force=true` refreshes); feeds Client integration UI. |
 | `custom_providers.py` | Custom provider CRUD in `config.json`, one key per provider ID via `secrets.py`, key masking, `lru_cache` (invalidate after writes). |
@@ -189,7 +187,8 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `notifications.py` | Turn-finish sound: `config.json::notifications` (`enabled`, `sound`), generated loud default WAV + uploaded sounds in `.key-router/notifications/`, cross-platform async playback with 0.75 s debounce (`notify_agent_done`). |
 
 | `provider_migrations.py` | Startup migration: folds a custom provider matching Command Code's base URL into the built-in `commandcode` provider (moves key, repoints routes, removes duplicate). Invoked from `cli/main.py::_serve()`. |
-| `skills.py` | Filesystem skills manager for Claude Code/Codex, global/project roots, `.disabled/` toggle, `npx skills@1.7.0 --copy`, `allowed_roots` fence. |
+| `skills.py` | Filesystem skills manager for Claude Code/Codex, global/project roots, `.disabled/` toggle, `npx skills@1.7.0 --copy`, workspace fence via `workspace.py`. |
+| `workspace.py` | `config.json::allowed_roots` safety fence shared by Skills, Test lab and personal tools; legacy `agents.json` read fallback + startup migration. |
 | `recent_dirs.py` | Last 8 project folders in `config.json`, used by the Skills tab project selector. |
 | `logging.py` | Shared `key-router` logger. Use `log_warn` / `log_error` / `logger.info`. |
 
@@ -201,25 +200,12 @@ its own repo later). `runner.proxy_env()` sets `ANTHROPIC_BASE_URL` etc. locally
 | `openai_compat.py` | Ingress schemas: `OpenAIRequest`, `ResponsesRequest`. |
 | `events.py` | `SSEEvent(format())` used by every provider stream. |
 
-### `bridge/` — agent-bridge service
-
-| File | Responsibility |
-| ---- | -------------- |
-| `app.py` | FastAPI app, bearer-token auth, concurrency limiter, turn orchestration, sub-agent handoff, ask_user continuation. |
-| `config.py` | `agents.json` loading/validation, `allowed_roots` fence, state/PID/log paths, `AgentConfigError`. |
-| `registry.py` | **All CLI argv knowledge.** Claude/Codex flag maps, tool profiles, `ask_user` MCP config, stdin payloads. |
-| `runner.py` | Spawn headless CLI in a new process group, read JSONL, per-turn timeout, kill tree, stderr capture, 64 MiB line limit. |
-| `sessions.py` | Chat-keyed state (`X-OpenWebUI-Chat-Id`), `__meta__` for pending questions and sub-agent handoffs. |
-| `sse.py` | JSONL event → reply text / markdown tool rendering / OpenAI SSE chunks. |
-| `directives.py` | Parses `/start`, `/stop`, `/call|/sub|/run`, `/agents|/list|/help`. |
-| `mcp_ask.py` | Minimal stdio MCP server exposing `ask_user` (Claude's own tool is unavailable under `-p`). |
-
 ### `webui/src/`
 
 No router/libraries beyond React. Tabs live in `App.tsx` (`clients`, `providers`, `testlab`,
-`tools`, `skills`, `agents`, `settings`); panel components are `ClientIntegrationPanel.tsx`, `AgentModal.tsx`, `BridgePanel.tsx`,
-`SkillsPanel.tsx`, `CustomProvidersPanel.tsx`, `CustomProviderModal.tsx`, `SettingsPanel.tsx`,
-`TestLabPanel.tsx`, `ToolsPanel.tsx`. Data comes from `fetch('/api/...')`; Vite proxies `/api` and `/v1`
+`tools`, `skills`, `settings`); panel components are `ClientIntegrationPanel.tsx`, `SkillsPanel.tsx`,
+`CustomProvidersPanel.tsx`, `CustomProviderModal.tsx`, `SettingsPanel.tsx`, `TestLabPanel.tsx`,
+`ToolsPanel.tsx`. `clientMeta.ts` shares client labels/icons/state; `theme.ts` persists color themes. Data comes from `fetch('/api/...')`; Vite proxies `/api` and `/v1`
 to `:8082` in dev. Styling is Tailwind utility classes with custom tokens in `index.css`.
 
 ### `tools/` — personal tool sub-apps
@@ -231,7 +217,7 @@ validates the session token on `/api/*`. It must not import anything from `proxy
 
 Its repo discovery (`git_tool/discovery.py`) treats the token as the source of truth: it lists
 GitHub repos by affiliation (`owner` / `collaborator` / `organization_member`, 100/page, 5-page cap)
-and only then scans the `allowed_roots` from `GET /api/agents` (depth 3, prunes
+and only then scans the `allowed_roots` from `GET /api/allowed-roots` (depth 3, prunes
 `node_modules`/venv/dist, 20k dirs / 20s) to mark which of those have a local clone. Clones the token
 cannot reach stay hidden; with no token (or an empty result) the list falls back to the local scan.
 `meta.source` says which mode produced the list. Results, pins and recent repos are cached in
@@ -256,13 +242,12 @@ thin platform wrappers.
 
 ### `test/`
 
-Flat pytest suite (610 tests). `test/conftest.py` isolates `runtime` settings, the real
-`~/.codex/config.toml` / `~/.claude/settings.json` paths, and silences
-turn-finish sound playback. Typical pattern: `TestClient(proxy.server.app)`
-plus `patch('proxy.server.provider_router.get_provider')` / `AsyncMock` providers.
-Bridge tests use `pytest-asyncio`, `tmp_path`, and `monkeypatch`. The git tool keeps its own
-suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.path`, so the root
-`python -m pytest` collects it too and `cd tools/git-tool && python -m pytest` still works.
+Flat pytest suite (494 tests). `test/conftest.py` isolates `runtime`, workspace `allowed_roots`,
+the real `~/.codex/config.toml` / `~/.claude/settings.json` paths, pins `platform.system()` to
+Linux by default, and silences turn-finish sound playback. Typical pattern:
+`TestClient(proxy.server.app)` plus `patch('proxy.server.provider_router.get_provider')` /
+`AsyncMock` providers. E2E tests live in `e2e/` (`npm run e2e`). Personal tool suites live in
+`tools/git-tool/tests/`; their `conftest.py` puts the package on `sys.path`.
 
 ---
 
@@ -280,17 +265,17 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
    `deepseek`, `google`), custom keys by provider ID. `.env` only holds `HOST`/`PORT`; `api_key_env`
    in `config.json` is obsolete and ignored. Dashboard responses only carry `has_key`/masked previews.
    `secrets.json` is gitignored and written atomically with `0600`.
-6. **`agents.json` is re-read on every bridge request.** Dashboard edits apply without a
-   restart. It is gitignored; `agents.example.json` is the template.
-7. **`allowed_roots` is a security fence.** `resolve_workdir()` and project-scoped skills
-   resolve symlinks and reject paths outside the roots.
-8. **Headless runs auto-deny prompts.** `--permission-prompts none`; `permission: edit`
-   still denies Bash. `ask_user` is pre-approved through `--allowedTools`. Keep that rule
-   in `registry.py`; removing it silently breaks the tool.
+6. **`config.json::allowed_roots` is the workspace fence** (Settings → Allowed roots, shared by
+   Skills, Test lab and personal tools). Legacy `agents.json::allowed_roots` is read as fallback
+   and migrated once by `config.workspace.migrate_legacy_agents_config()`.
+7. **`allowed_roots` is a security fence.** `config/workspace.py::resolve_fenced_path()` and
+   project-scoped skills resolve symlinks and reject paths outside the roots.
+8. **Headless runs auto-deny prompts.** `proxy/testlab_runner.py::claude_argv` always passes
+   `--permission-prompts none`; never wait for a human permission prompt.
 9. **Prompt goes through stdin, not argv.** `--tools`, `--add-dir`, `--allowedTools` are
-   variadic and would swallow a trailing prompt. Do not move it back to argv.
-10. **Every turn is a new process** (spawn + `--resume`). Kill the process group on
-    timeout/stop; never leave orphaned agents editing files.
+   variadic and would swallow a trailing prompt. `claude_stdin()` keeps the prompt on stdin.
+10. **Every Test lab run is its own process group.** Kill the tree on timeout/stop; never leave
+    orphaned CLI processes editing files.
 11. **Agentic retry is deliberate.** On `/v1/messages` and `/v1/responses`, with tools
     offered, a premature/truncated/empty/narrating/garbled reply is retried (max 3) with
     `AGENTIC_NUDGE` and a bumped `max_tokens`. `/v1/chat/completions` does **not** retry.
@@ -305,15 +290,14 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     `openai_base._repair_tool_call_pairing` fills missing results and drops orphans; user
     text and images always follow the `tool` messages. Images inside a `tool_result` are
     forwarded as a follow-up user message (function tool messages are text-only).
-13. **Bridge must not import `proxy/` or `config/`.** It is intentionally separable.
-14. **Only `cli: "claude"` agents run today.** `bridge/app.py` rejects `cli: "codex"`
-    turns with a "Phase 2" message; `bridge/registry.py::codex_argv` exists but is unused.
+13. **The legacy Agent bridge is retired.** Do not reintroduce `bridge/`, `/api/bridge/*`, `/api/agents*`, `agents.json` agent specs, or the Agents tab.
+14. **Docker publishes only `127.0.0.1:8082`.** The proxy has no authentication; keep the host binding localhost unless the user adds their own auth/reverse proxy.
 15. **Tests patch `proxy.server.*`.** Keep the re-export/delegation shims in
     `proxy/server.py` and `proxy/server_helpers.py` usage intact.
 16. **Cross-platform is mandatory.** CI runs Ubuntu **and Windows**; avoid POSIX-only
     paths, signals, and shell assumptions. Use `pathlib`, `os.replace`, guarded `killpg`.
-17. **Do not edit `venv/`, `webui/node_modules/`, `projects/`, `backup/`, `bridge.log`,
-    `bridge/state.json`, `.env`, `agents.json`, or `__pycache__/`.**
+17. **Do not edit `venv/`, `webui/node_modules/`, `projects/`, `backup/`, `.env`,
+    `secrets.json`, or `__pycache__/`.**
 18. **The proxy prunes historical images.** `proxy/image_context.py::prune()` runs on the
     `AnthropicRequest` in all three ingress routers, after conversion and before
     `translate_request` — the only provider-agnostic seam. It replaces the oldest image blocks
@@ -325,16 +309,15 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     upstream's body limit (e.g. 32 MB) before the image-count cap is reached. A one-off prune on
     a retried turn is fine (the object is mutated once), but never call it twice on the same
     request.
-20. **Test lab runs headless inside the proxy.** It reuses `bridge.runner`/`registry`/`sse` but does
-    not need the bridge process. Scenarios are `quick-check` (image, HTML, OS/languages, Markdown
-    review) and `image-pruning` (the agent
-    reports the image limits from `/api/settings`; the run records `image_prune` for the delta and
-    is judged against it). Workdirs are fenced by
-    `agents.json::allowed_roots`; artifacts go to
-    `<workdir>/.key-router-testlab/<run-id>/`; only one run is active at a time. A model written as
-    `<builtin|custom-provider>/<model>` resolves **directly**, bypassing `config.json` routes, on every
-    ingress. Codex gets `--skip-git-repo-check` and `-i <path>` for images; Claude gets image blocks
-    through stdin (`--input-format stream-json`).
+20. **Test lab runs headless inside the proxy.** It uses `proxy/testlab_runner.py` (no bridge
+    process). Scenarios are `quick-check` (image, HTML, OS/languages, Markdown review) and
+    `image-pruning` (the agent reports the image limits from `/api/settings`; the run records
+    `image_prune` for the delta and is judged against it). Workdirs are fenced by
+    `config.json::allowed_roots`; artifacts go to `<workdir>/.key-router-testlab/<run-id>/`; only
+    one run is active at a time. A model written as `<builtin|custom-provider>/<model>` resolves
+    **directly**, bypassing `config.json` routes, on every ingress. Codex gets
+    `--skip-git-repo-check` and `-i <path>` for images; Claude gets image blocks through stdin
+    (`--input-format stream-json`).
 21. **Reasoning must survive Responses round-trips.** Anthropic `thinking` blocks become
     Responses `reasoning` items (never assistant text); Codex echoes them back and
     `responses_to_anthropic` re-attaches them to the `tool_use` message. DeepSeek `/anthropic`
@@ -364,7 +347,7 @@ suite in `tools/git-tool/tests/`; its `conftest.py` puts the package on `sys.pat
     clients show **Not installed** and the connect API rejects them with HTTP 400; IDE connect
     writes only `claudeCode.disableLoginPrompt` in that editor's User settings and has its own
     remove endpoint target. `client_models.save_shared_config` updates legacy `model_mappings` for
-    both CLI clients so family aliases and bridge agents keep working. Claude sync writes
+    both CLI clients so family aliases keep working. Claude sync writes
     `modelPicker` rows (no `ANTHROPIC_MODEL`) plus a managed default `model`; Codex sync writes
     direct-slug catalog entries and sets `model` when missing/legacy. Clients pick up changes on
     the next session/reload/restart; there is no live push into a running client.
@@ -503,23 +486,16 @@ on every instantiation, so Settings changes apply without a restart.
   "runtime": {"stream_mode": "retry", "rate_limit_rpm": 0, "rate_limit_max_wait_sec": 120, "codex_context_window": 0},
   "image_limits": {"enable": true, "max_images": 100, "keep_recent": 1, "placeholder": true, "max_bytes": 28000000, "routes": {}},
   "notifications": {"enabled": true, "sound": "default"},
+  "allowed_roots": ["/absolute/project/folder"],
   "detected": {"clients": {"claude": {}, "codex": {}}, "ides": {}},
   "recent_dirs": []
 }
 ```
 
-`config/store.py` owns atomic writes, canonical key order, and startup migration (`migrate_config_file()`).
+`config/store.py` owns atomic writes, canonical key order, and startup migration (`migrate_config_file()`). `config/workspace.py` owns `allowed_roots` (fence for Skills/Test lab/tools).
 `client_models.default_model` is the single source of truth; `ModelMapper` derives `claude` / `codex`
 family fallbacks from it automatically, so `model_mappings` is only persisted when explicit custom
 model overrides exist. Legacy `ide_detected` and `codex_cli_detected` migrate into `detected.{clients, ides}`.
-
-### `agents.json` (gitignored, dashboard-managed, template `agents.example.json`)
-
-Top level: `host`, `port`, `token`, `key_router_url`, `allowed_roots`, `default_agent`,
-`max_concurrent_runs`, `turn_timeout_sec`, `allow_bypass`, `agents[]`.
-Per agent: `id`, `name`, `cli`, `model`, `workdir`, `permission`, `effort`, `tools`,
-`restricted`, `add_dirs`, `append_system_prompt`, `fallback_model`, `max_budget_usd`,
-`allowed_tools`, `disallowed_tools`. Valid values live in `bridge/config.py`.
 
 ### Files written outside the repo
 
@@ -553,7 +529,7 @@ Installed tool code lives in the repo's `tools/<id>/`.
   security decisions; preserve that style. Do not narrate obvious code.
 - **Frontend:** React 19 function components + hooks, Tailwind classes, no new runtime
   dependencies unless required. Keep `App.tsx` as the shell and put panels in their own file.
-- **Git:** conventional commits with a scope, e.g. `feat(bridge): ...`, `fix(proxy): ...`.
+- **Git:** conventional commits with a scope, e.g. `feat(testlab): ...`, `fix(proxy): ...`.
 
 ---
 
@@ -567,10 +543,10 @@ Before calling a change done:
    Anthropic (`/v1/messages`) and OpenAI/Responses ingress when relevant.
 4. If a provider changed: test against its real endpoint or a mocked adapter; check tools,
    images, thinking and truncation.
-5. If the bridge changed: `python -m bridge` starts, `/health` is OK, and a turn still
-   streams; ensure no orphan process remains after `/stop` or timeout.
-6. If files moved: re-exports added; imports and tests still resolve.
-7. Update `README.md` / `CHANGELOG.md` / this file when behavior or structure changes.
+5. Run `npm run e2e` for ingress/provider/SSE changes (fake OpenAI + Anthropic upstreams).
+6. If Docker files changed: `docker compose config` and build/run against `/api/health`.
+7. If files moved: re-exports added; imports and tests still resolve.
+8. Update `README.md` / `CHANGELOG.md` / this file when behavior or structure changes.
 
 ---
 
@@ -584,12 +560,11 @@ Before calling a change done:
 **Add a management endpoint:** put it in `proxy/routers/management.py` (or a new router),
 register the router in `proxy/app.py`, and expose it from `webui/src/App.tsx`.
 
-**Add an agent field:** add it to `AgentSpec` (`bridge/config.py`), validate it in
-`validate_agent`, map it to a CLI flag in `bridge/registry.py`, mirror it in
-`proxy/routers/agents.py::AgentPayload`, and add it to `AgentModal.tsx` + `agents.example.json`.
+**Change Test lab CLI flag handling:** only in `proxy/testlab_runner.py`; update
+`test/test_testlab_runner.py` and `test/test_testlab.py`.
 
-**Change CLI flag handling:** only in `bridge/registry.py`; then update
-`test/test_bridge_registry.py` and `README.md`.
+**Change the workspace fence:** edit `config/workspace.py` and keep Settings → Allowed roots,
+`proxy/testlab.py`, `config/skills.py` and `tools/git-tool` on `/api/allowed-roots`.
 
 **Add a personal tool:** create a repo with `tool.json` (`id`, `name`, `start`, optional `setup`,
 `health`, `default_port`, `env`), a `/health` endpoint, and bind `127.0.0.1`. Publish it and install
@@ -616,7 +591,7 @@ dated `YYYY-MM-DD`, Added/Fixed/Changed/Tested with).
 | 400 on multi-turn tool calls / thinking | `provider/openai_base.py`, `provider/deepseekplatform/adapter.py` |
 | 400 `Unsupported parameter(s): extra_body` | `provider/openai_base.py` — `extra_body` is a LiteLLM SDK field, never a JSON body key |
 | Gemini empty response / 400 on tools | `provider/googleaistudio/adapter.py` (schema sanitizing, `thoughtSignature`) |
-| Test lab run fails immediately | `proxy/testlab.py` (CLI in `PATH`, `allowed_roots` fence, image base64/size), `bridge/registry.py` flags |
+| Test lab run fails immediately | `proxy/testlab.py` (CLI in `PATH`, `allowed_roots` fence, image base64/size), `proxy/testlab_runner.py` flags |
 | Tool will not start / stays "starting" | `proxy/tools_hub.py` (manifest `start`/`health`, port, env), `.key-router/logs/<id>.log` |
 | Tool iframe shows 401 | session token mismatch — restart the tool; check `KEY_ROUTER_TOOL_TOKEN` handling in the tool |
 | Codex "narrates" instead of running tools | `proxy/responses_ingress.py` (`looks_like_action_narration`, `_extract_text_tool_calls`), `proxy/routers/responses.py` |
@@ -630,9 +605,7 @@ dated `YYYY-MM-DD`, Added/Fixed/Changed/Tested with).
 | `Invalid input at thinking` | `proxy/routers/anthropic.py::_strip_thinking_display` (Claude Code sends `thinking.display`) |
 | `content[].thinking ... must be passed back` | `proxy/responses_ingress.py` (thinking ↔ Responses `reasoning` items; attach to `tool_use`) |
 | Truncated stream / max_tokens retry loops | `proxy/routers/anthropic.py`, `proxy/retry.py`, `_map_finish_reason` in adapters |
-| Images dropped | `proxy/image_utils.py`, `proxy/*_ingress.py`, `bridge/app.py::_image_block` |
+| Images dropped | `proxy/image_utils.py`, `proxy/*_ingress.py` |
 | IDE shows Not installed / cannot connect | `proxy/server_helpers.py::ide_installed`, `/api/client-integration` `ides` status, Connect clients UI |
-| Bridge "Invalid agent configuration" | `bridge/config.py` validation, `bridge.log`, `proxy/routers/agents.py::_tail_log` |
-| Bridge turn hangs / orphan process | `bridge/runner.py`, `agents.json::turn_timeout_sec` |
-| Skills install fails | `config/skills.py` (`npx skills`, Node ≥ 22.20), `bridge/config.py::allowed_roots` |
+| Skills install fails | `config/skills.py` (`npx skills`, Node ≥ 22.20), `config/workspace.py::allowed_roots` |
 | Dashboard blank | build `webui/dist`; check `proxy/app.py` static mount |

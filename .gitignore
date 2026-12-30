@@ -41,7 +41,7 @@ projects/
 .key-router-testlab/
 
 # ========================
-# agent-bridge
+# legacy agent bridge
 # ========================
 agents.json
 bridge/state.json
