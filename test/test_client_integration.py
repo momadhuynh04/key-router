@@ -168,10 +168,12 @@ def test_ide_integration_connect_sync_remove(tmp_path, temp_config, monkeypatch)
     response = client.get("/api/client-integration")
     data = response.json()
     assert set(data["ides"].keys()) == {"vscode", "vscodium", "cursor"}
+    from proxy.routers.management import _display_home_path
+
     assert data["ides"]["vscode"] == {
         "installed": True,
         "configured": False,
-        "config_path": str(vscode_path),
+        "config_path": _display_home_path(str(vscode_path)),
     }
     assert data["ides"]["cursor"]["installed"] is False
 

@@ -243,8 +243,8 @@ thin platform wrappers.
 ### `test/`
 
 Flat pytest suite (494 tests). `test/conftest.py` isolates `runtime`, workspace `allowed_roots`,
-the real `~/.codex/config.toml` / `~/.claude/settings.json` paths, pins `platform.system()` to
-Linux by default, and silences turn-finish sound playback. Typical pattern:
+the real `~/.codex/config.toml` / `~/.claude/settings.json` paths, and silences turn-finish
+sound playback; keep tests platform-portable (CI runs Ubuntu + Windows). Typical pattern:
 `TestClient(proxy.server.app)` plus `patch('proxy.server.provider_router.get_provider')` /
 `AsyncMock` providers. E2E tests live in `e2e/` (`npm run e2e`). Personal tool suites live in
 `tools/git-tool/tests/`; their `conftest.py` puts the package on `sys.path`.

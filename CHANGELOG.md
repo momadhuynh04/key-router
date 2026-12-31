@@ -138,8 +138,7 @@ matching section here. Releases before 0.1.32 are tracked in git history (`git l
   variables (`tailwind.config.js` + `index.css`), persist in `localStorage` and apply immediately.
 - **CI hardening (#19)** — CI now caches pip/npm, uses `npm ci` + `npm run lint` on both OSes,
   runs pytest with `--tb=short` + JUnit XML uploads (Ubuntu/Windows Python 3.11 + Ubuntu 3.13), adds
-  an E2E job, pins `platform.system()` to Linux in tests by default, and sets UTF-8 env vars on
-  Windows. Docker operations are documented for localhost-only exposure.
+  an E2E job, UTF-8 env vars on Windows, and portable path expectations (no host-OS pinning). Docker operations are documented for localhost-only exposure.
 - **Normalized `config.json` & symmetric client detection** — added `config/store.py` for shared
   atomic writes, canonical key ordering, and startup migration. `client_models` is now the single
   source of truth (`ModelMapper` derives `claude`/`codex` family fallbacks from

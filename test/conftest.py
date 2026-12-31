@@ -62,14 +62,3 @@ def isolate_workspace_config(tmp_path, monkeypatch):
     workspace_config.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(workspace, "_get_config_path", lambda: str(workspace_config))
     monkeypatch.setattr(workspace, "_legacy_agents_path", lambda: str(tmp_path / "no-agents.json"))
-
-
-@pytest.fixture(autouse=True)
-def pin_platform_system(monkeypatch):
-    """Pin platform.system() so a Windows/Linux difference cannot silently break a test.
-
-    Tests that need the Windows branch should monkeypatch platform.system themselves.
-    """
-    import platform
-
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
